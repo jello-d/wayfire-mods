@@ -140,6 +140,17 @@
 #                   (hwdp W3): `slices: true`, still there after one
 #                   output's instance stops, gone once the plugin unloads
 #                   (stock has no such method)
+#   wallpaper-share two outputs on one map decode each file ONCE: the
+#                   decoded images are shared (tackup TW3)
+#   wallpaper-regrid vwidth and vheight in one set: one regrid per output
+#                   (wayfire signals each dimension apart) and no decode,
+#                   the new cell drawn from what was already loaded
+#   wallpaper-onepass the grid and a new map in one set: one pass, and only
+#                   the one file the map adds is decoded
+#   wallpaper-recut a file re-cut at the same path is drawn new: the cache
+#                   is checked against the disk (a guard on the cache:
+#                   stock draws it new too, and fails only for want of the
+#                   decode line)
 #   filters-output  a view shader set on a window on HEADLESS-2, that output
 #                   then switched off (which FREES wayfire's output): the
 #                   shader replaced still renders on the window's new output,
@@ -1770,6 +1781,83 @@ session_wallslice() {
   _live_stop
 }
 
+# --- wallpaper-cache: a desk change decodes only what is new (tackup TW3) --
+# _decodes / _grids: the plugin's own log lines so far, the instrument
+# every check here reads (stock prints neither, so each check fails there)
+_decodes() { grep -c 'workspace-wallpaper: .*: decoded' "$S/wf.log"; }
+_grids() { grep 'workspace-wallpaper: .*: grid ' "$S/wf.log" \
+  | grep -v ' 0x0 -> ' | sed 's/.*workspace-wallpaper: //' | sort \
+  | tr '\n' ';'; }
+# _ws_px <x> <y>: every output to workspace (x,y), then HEADLESS-1's centre
+_ws_px() {
+  for _o in $(jpy "' '.join(str(o['id']) for o in d)" < "$S/outputs.json")
+  do
+    ipc vswitch/set-workspace \
+      "{\"x\": $1, \"y\": $2, \"output-id\": $_o}" > /dev/null 2>&1
+  done
+  sleep 0.6
+  out_px HEADLESS-1 0.5 0.5
+}
+session_wallcache() {
+  _w=$T/wallc; mkdir -p "$_w"
+  ppm "$_w/r.ppm" 64 64 "255 0 0"; ppm "$_w/g.ppm" 64 64 "0 255 0"
+  ppm "$_w/b.ppm" 64 64 "0 0 255"; ppm "$_w/w.ppm" 64 64 "255 255 255"
+  ppm "$_w/m.ppm" 64 64 "255 0 255"
+  # A: four files, every one inside the 2x2 it starts on, so growing to
+  # 3x3 needs nothing new. B: m.ppm at (1,0), the rest as A.
+  printf '%s\n' '0 0 r.ppm' '1 0 g.ppm' '0 1 b.ppm' '1 1 w.ppm' \
+    '2 0 r.ppm' '2 1 g.ppm' '0 2 b.ppm' '1 2 w.ppm' '2 2 r.ppm' \
+    > "$_w/a.map"
+  sed 's/^1 0 g.ppm$/1 0 m.ppm/' "$_w/a.map" > "$_w/b.map"
+  printf '%s\n' '[core]' \
+    'plugins = ipc ipc-rules vswitch workspace-wallpaper' \
+    'xwayland = false' 'vwidth = 2' 'vheight = 2' '' \
+    '[workspace-wallpaper]' "directory = $_w" "manifest = $_w/a.map" '' \
+    '[output:HEADLESS-1]' 'mode = 1280x720@60000' 'position = 0,0' '' \
+    '[output:HEADLESS-2]' 'mode = 1280x720@60000' 'position = 1280,0' \
+    > "$T/wallcache.ini"
+  start_wayfire "$T/s16" "$T/wallcache.ini" 2
+  ipc window-rules/list-outputs > "$S/outputs.json"
+  sleep 0.5
+
+  # Two outputs, one decode: the cache is shared, not per output.
+  _d=$(_decodes)
+  _l=$(grep -o 'decoded [0-9]* of [0-9]* images' "$S/wf.log" | tr '\n' ';')
+  [ "$_d" = 1 ] && [ "$_l" = "decoded 4 of 4 images;" ]
+  check wallpaper-share $? "both outputs started, decode lines [$_l]"
+
+  # Both dimensions in one set: one regrid per output, and no decode.
+  ipc wayfire/set-config-options \
+    '{"core/vwidth": 3, "core/vheight": 3}' > /dev/null
+  _px=$(_ws_px 2 0)
+  _g=$(_grids)
+  [ "$(_decodes)" = 1 ] && [ "$_px" = "255 0 0" ] &&
+    [ "$_g" = "HEADLESS-1: grid 2x2 -> 3x3;HEADLESS-2: grid 2x2 -> 3x3;" ]
+  check wallpaper-regrid $? "grids [$_g], decodes $(_decodes), (2,0) [$_px]"
+
+  # Grid AND map in one set: one pass, one new file decoded, once.
+  ipc wayfire/set-config-options "{\"core/vwidth\": 2, \"core/vheight\": 2,
+    \"workspace-wallpaper/manifest\": \"$_w/b.map\"}" > /dev/null
+  _px=$(_ws_px 1 0)
+  _g=$(_grids)
+  _g2="HEADLESS-1: grid 2x2 -> 3x3;HEADLESS-1: grid 3x3 -> 2x2;"
+  _g2="${_g2}HEADLESS-2: grid 2x2 -> 3x3;HEADLESS-2: grid 3x3 -> 2x2;"
+  _l=$(grep -o 'decoded [0-9]* of [0-9]* images' "$S/wf.log" | tr '\n' ';')
+  [ "$_l" = "decoded 4 of 4 images;decoded 1 of 4 images;" ] &&
+    [ "$_px" = "255 0 255" ] && [ "$_g" = "$_g2" ]
+  check wallpaper-onepass $? "decodes [$_l], grids [$_g], (1,0) [$_px]"
+
+  # A file re-cut at the same path is drawn new: the cache checks the disk.
+  ppm "$_w/g.ppm" 64 64 "255 255 0"
+  cp "$_w/a.map" "$_w/c.map"
+  ipc wayfire/set-config-options \
+    "{\"workspace-wallpaper/manifest\": \"$_w/c.map\"}" > /dev/null
+  _px=$(_ws_px 1 0)
+  [ "$_px" = "255 255 0" ] && [ "$(_decodes)" = 3 ]
+  check wallpaper-recut $? "(1,0) after the re-cut [$_px], decodes $(_decodes)"
+  _live_stop
+}
+
 # --- filters-output: a view shader outlives its output (hwdp W4) ----------
 # wf_filters took its view's output once and handed its hook back to that
 # output when destroyed; after an undock that output was freed. Switching a
@@ -1928,6 +2016,7 @@ session_idleaudit
 session_awake
 session_annograd
 session_wallslice
+session_wallcache
 session_filtersout
 session_capteardown
 [ "$FAILS" = 0 ] || fail "$FAILS live check(s) failed against $P"

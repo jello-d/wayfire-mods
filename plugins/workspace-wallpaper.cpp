@@ -38,6 +38,26 @@
 // LOADED code apart from a newer one installed but not yet running: an
 // integrator points this plugin at a slice manifest only on a yes, since an
 // old parser turns every slice line into a black cell.
+//
+// A DESK CHANGE DECODES ONLY WHAT IT HAS NOT SEEN (tackup TW3). Decoding is
+// the whole cost here (seconds for a map of large JPEGs, and the compositor
+// draws nothing meanwhile), so:
+//   - every decoded image lives in ONE cache shared by all outputs' instances
+//     (wlroots gives the compositor one GL context), keyed by path and
+//     checked against the file's mtime and size, so a re-cut slice at the
+//     same path is decoded again and an unchanged one never is;
+//   - a grid change, a wset swap and every option change only SCHEDULE one
+//     apply on an idle callback, so vwidth, vheight and the manifest set in
+//     one IPC call cost one pass (wayfire signals each dimension apart), and
+//     the IPC reply goes out before the work;
+//   - the apply builds the new cells and swaps them in within one callback,
+//     so the old wallpaper is drawn until the new one is ready: no black;
+//   - what is still to decode is decoded in parallel, uploaded serially.
+// Bounded: an image no output uses any more is kept, most recently used
+// first, while the kept total stays within the session's peak in-use size,
+// so a re-dock to the desk just left costs no decode and memory stays under
+// twice the largest desk. The last instance's fini empties the cache, since
+// the .so may be unloaded the moment fini returns.
 
 #include <wayfire/plugin.hpp>
 #include <wayfire/per-output-plugin.hpp>
@@ -49,21 +69,28 @@
 #include <wayfire/scene-render.hpp>
 #include <wayfire/signal-definitions.hpp>
 #include <wayfire/workspace-set.hpp>
+#include <wayfire/util.hpp>
 #include <wayfire/util/log.hpp>
 #include <wayfire/plugins/common/shared-core-data.hpp>
 #include <wayfire/plugins/ipc/ipc-method-repository.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
-// Image loading (JPEG/PNG/etc).
+// Image loading (JPEG/PNG/etc). v2.30 keeps its failure reason thread-local,
+// and nothing here sets its global flags, so decoding is thread-safe.
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb/stb_image.h>
 
@@ -76,24 +103,26 @@ enum class fit_mode_t {
   CENTER,
 };
 
-struct gl_texture_t {
+// A decoded image on the GPU. Shared: every cell and every output naming the
+// same file draws this one texture.
+struct wall_image_t {
   GLuint tex = (GLuint)-1;
   int width = 0;
   int height = 0;
-  bool valid = false;
-  bool slice = false;  // a pre-cut slice: drawn over this output's own rect
 
-  void destroy() {
-    if (valid && (tex != (GLuint)-1)) {
-      GLuint t = tex;
-      wf::gles::run_in_context([&] { glDeleteTextures(1, &t); });
-    }
-    tex = (GLuint)-1;
-    width = height = 0;
-    valid = false;
-    slice = false;
+  wall_image_t() = default;
+  wall_image_t(const wall_image_t&) = delete;
+  wall_image_t& operator=(const wall_image_t&) = delete;
+
+  size_t bytes() const { return (size_t)width * (size_t)height * 4; }
+
+  ~wall_image_t() {
+    if (tex == (GLuint)-1) return;
+    GLuint t = tex;
+    wf::gles::run_in_context([&] { glDeleteTextures(1, &t); });
   }
 };
+using image_ptr = std::shared_ptr<const wall_image_t>;
 
 static GLuint create_solid_rgba_texture(uint8_t r, uint8_t g, uint8_t b,
                                         uint8_t a) {
@@ -113,17 +142,17 @@ static GLuint create_solid_rgba_texture(uint8_t r, uint8_t g, uint8_t b,
   return tex;
 }
 
-static bool upload_rgba_to_gl(gl_texture_t& out, const uint8_t *rgba, int w,
-                              int h) {
-  if (!rgba || (w <= 0) || (h <= 0)) return false;
+static std::shared_ptr<wall_image_t> upload_rgba_to_gl(const uint8_t *rgba,
+                                                       int w, int h) {
+  if (!rgba || (w <= 0) || (h <= 0)) return nullptr;
 
-  out.destroy();
-  out.width = w;
-  out.height = h;
+  auto out = std::make_shared<wall_image_t>();
+  out->width = w;
+  out->height = h;
 
   wf::gles::run_in_context([&] {
-    glGenTextures(1, &out.tex);
-    glBindTexture(GL_TEXTURE_2D, out.tex);
+    glGenTextures(1, &out->tex);
+    glBindTexture(GL_TEXTURE_2D, out->tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -133,9 +162,138 @@ static bool upload_rgba_to_gl(gl_texture_t& out, const uint8_t *rgba, int w,
                  rgba);
   });
 
-  out.valid = true;
-  return true;
+  return out;
 }
+
+// The images every instance draws, by path. See the header for the rules.
+class image_cache_t {
+  struct entry_t {
+    fs::file_time_type mtime;
+    uintmax_t size = 0;
+    std::shared_ptr<wall_image_t> image;
+    uint64_t used = 0;  // the request that last wanted it
+  };
+
+  struct decoded_t {
+    stbi_uc *px = nullptr;
+    int w = 0, h = 0;
+    std::string error;
+  };
+
+  std::map<std::string, entry_t> entries;
+  uint64_t clock = 0;
+  size_t peak_in_use = 0;
+
+  static void decode_all(const std::vector<std::string>& paths,
+                         std::vector<decoded_t>& out) {
+    out.assign(paths.size(), {});
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+      for (size_t i; (i = next++) < paths.size();) {
+        int comp = 0;
+        out[i].px = stbi_load(paths[i].c_str(), &out[i].w, &out[i].h, &comp,
+                              4);
+        if (!out[i].px) out[i].error = stbi_failure_reason();
+      }
+    };
+
+    unsigned cores = std::thread::hardware_concurrency();
+    size_t n = std::min<size_t>(paths.size(),
+                                std::max(1u, std::min(8u, cores)));
+    std::vector<std::thread> pool;
+    for (size_t t = 1; t < n; t++) pool.emplace_back(work);
+    work();
+    for (auto& t : pool) t.join();
+  }
+
+ public:
+  // Every path in `want` that names a readable image, decoding the ones not
+  // cached (or changed on disk since). An unusable path is left out, and the
+  // caller says what it meant to draw there.
+  std::map<std::string, image_ptr> get(const std::set<std::string>& want,
+                                       const std::string& who) {
+    clock++;
+    std::map<std::string, image_ptr> got;
+    std::vector<std::string> todo;
+    std::vector<std::pair<fs::file_time_type, uintmax_t>> stamps;
+
+    for (auto& path : want) {
+      std::error_code ec;
+      auto mtime = fs::last_write_time(path, ec);
+      uintmax_t size = ec ? 0 : fs::file_size(path, ec);
+      if (ec) continue;
+
+      auto it = entries.find(path);
+      if ((it != entries.end()) && (it->second.mtime == mtime) &&
+          (it->second.size == size)) {
+        it->second.used = clock;
+        got[path] = it->second.image;
+        continue;
+      }
+      todo.push_back(path);
+      stamps.push_back({mtime, size});
+    }
+    if (todo.empty()) return got;
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<decoded_t> px;
+    decode_all(todo, px);
+
+    for (size_t i = 0; i < todo.size(); i++) {
+      if (!px[i].px) {
+        LOGE("workspace-wallpaper: failed to load ", todo[i], ": ",
+             px[i].error);
+        entries.erase(todo[i]);
+        continue;
+      }
+      auto image = upload_rgba_to_gl(px[i].px, px[i].w, px[i].h);
+      stbi_image_free(px[i].px);
+      if (!image) {
+        LOGE("workspace-wallpaper: upload failed ", todo[i]);
+        continue;
+      }
+      entries[todo[i]] = {stamps[i].first, stamps[i].second, image, clock};
+      got[todo[i]] = image;
+    }
+
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    LOGI("workspace-wallpaper: ", who, ": decoded ", todo.size(), " of ",
+         want.size(), " images in ", ms, " ms");
+    return got;
+  }
+
+  // Forget what no instance draws, past the bound in the header. Call it
+  // once the caller's own references are in the nodes, not before.
+  void trim() {
+    size_t in_use = 0;
+    std::vector<std::map<std::string, entry_t>::iterator> idle;
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+      if (it->second.image.use_count() > 1)
+        in_use += it->second.image->bytes();
+      else
+        idle.push_back(it);
+    }
+    peak_in_use = std::max(peak_in_use, in_use);
+
+    std::sort(idle.begin(), idle.end(), [] (auto& a, auto& b) {
+      return a->second.used > b->second.used;
+    });
+    size_t kept = 0;
+    for (auto it : idle) {
+      size_t b = it->second.image->bytes();
+      if (kept + b <= peak_in_use)
+        kept += b;
+      else
+        entries.erase(it);
+    }
+  }
+
+  void clear() {
+    entries.clear();
+    peak_in_use = 0;
+  }
+};
 
 static std::optional<fs::path> find_image_for_cell(const fs::path& dir,
                                                    const std::string& base) {
@@ -227,10 +385,11 @@ class wallpaper_node_t : public node_t {
   int x = 0, y = 0, w = 0, h = 0;
 
  public:
-  // Set by the plugin after creation.
-  gl_texture_t *wall_tex = nullptr;
+  // Set by the plugin after creation. The node holds its image, so an image
+  // lives exactly as long as some cell draws it (and the cache's bound).
+  image_ptr image;
+  bool slice = false;  // a pre-cut slice: drawn over this output's own rect
   GLuint black_tex = (GLuint)-1;
-  fit_mode_t mode = fit_mode_t::FILL;
 
   // Global cover rectangle for this cell: where the (cover-scaled) image sits,
   // in GLOBAL union coordinates, computed once against the whole layout. Every
@@ -311,8 +470,7 @@ void wallpaper_render_instance_t::render(
       //    to the damaged box, so each output shows only its slice, and
       //    because every output draws the same global rect, the slices tile
       //    seamlessly.
-      if (owner->wall_tex && owner->wall_tex->valid) {
-        auto& t = *owner->wall_tex;
+      if (owner->image) {
         wf::geometry_t dst = {
             node_box.x + (owner->cover_x - owner->out_origin_x),
             node_box.y + (owner->cover_y - owner->out_origin_y),
@@ -320,8 +478,8 @@ void wallpaper_render_instance_t::render(
             (double)owner->cover_h,
         };
 
-        OpenGL::render_texture(wf::gles_texture_t{t.tex}, data.target, dst,
-                               glm::vec4(1.0),
+        OpenGL::render_texture(wf::gles_texture_t{owner->image->tex},
+                               data.target, dst, glm::vec4(1.0),
                                OpenGL::TEXTURE_TRANSFORM_INVERT_Y);
       }
     }
@@ -329,6 +487,9 @@ void wallpaper_render_instance_t::render(
 }
 
 }  // namespace wf::scene::workspace_wallpaper
+
+using wallpaper_node_ptr =
+    std::shared_ptr<wf::scene::workspace_wallpaper::wallpaper_node_t>;
 
 class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
   wf::option_wrapper_t<std::string> directory{"workspace-wallpaper/directory"};
@@ -338,11 +499,13 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
 
   GLuint black_tex = (GLuint)-1;
 
-  // One method for every output's instance: the first to start registers
-  // it, the last to stop removes it (any one unregistering removes it for
-  // all, so the count is the point). The answer is about the code, not an
-  // output, so which instance's handler is installed does not matter.
-  static inline int capability_users = 0;
+  // State shared by every output's instance: the first to start registers
+  // the IPC method, the last to stop removes it and empties the cache (any
+  // one unregistering removes it for all, so the count is the point). The
+  // capability is about the code, not an output, so which instance's
+  // handler is installed does not matter.
+  static inline int users = 0;
+  static inline image_cache_t cache;
   bool counted = false;
   wf::shared_data::ref_ptr_t<wf::ipc::method_repository_t> ipc;
   wf::ipc::method_callback capabilities = [] (const wf::json_t&) {
@@ -351,17 +514,16 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
     return r;
   };
 
-  wf::dimensions_t grid_size{1, 1};
-  wf::geometry_t og{0, 0, 0, 0};
-
-  std::vector<std::vector<gl_texture_t>> textures;
-  std::vector<std::vector<
-      std::shared_ptr<wf::scene::workspace_wallpaper::wallpaper_node_t>>> nodes;
+  // The grid of `nodes`, which may lag the wset's grid until the next apply.
+  wf::dimensions_t grid_size{0, 0};
+  std::vector<std::vector<wallpaper_node_ptr>> nodes;
 
   fit_mode_t current_mode = fit_mode_t::FILL;
   std::map<std::pair<int, int>, std::string> manifest_map;
   // This output's pre-cut slices, from `X Y OUTPUT /abs` lines naming it.
   std::map<std::pair<int, int>, std::string> slice_map;
+
+  wf::wl_idle_call idle_apply;
 
   static std::string expand_home(const std::string& in) {
     if (!in.empty() && (in[0] == '~') && (in.size() == 1 || in[1] == '/')) {
@@ -398,41 +560,13 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
   }
 
   // Take every node OUT OF THE SCENE, not just out of our vector: the scene
-  // holds its own reference, and each node points at a texture of ours, so a
-  // node left behind draws from freed memory once that texture goes.
+  // holds its own reference to each node, and with it the node's image.
   void remove_nodes() {
     for (auto& col : nodes)
       for (auto& n : col)
         if (n) wf::scene::remove_child(n);
     nodes.clear();
-  }
-
-  void rebuild_nodes() {
-    grid_size = output->wset()->get_workspace_grid_size();
-    og = output->get_relative_geometry();
-
-    remove_nodes();
-    nodes.resize(grid_size.width);
-    for (int x = 0; x < grid_size.width; x++) nodes[x].resize(grid_size.height);
-
-    auto layer_root = output->node_for_layer(wf::scene::layer::BACKGROUND);
-
-    for (int x = 0; x < grid_size.width; x++) {
-      for (int y = 0; y < grid_size.height; y++) {
-        auto n = std::make_shared<
-            wf::scene::workspace_wallpaper::wallpaper_node_t>(
-            x * og.width, y * og.height, og.width, og.height);
-
-        n->black_tex = black_tex;
-        n->wall_tex = &textures[x][y];
-        n->mode = current_mode;
-
-        wf::scene::add_front(layer_root, n);
-        nodes[x][y] = n;
-      }
-    }
-
-    apply_viewport(output->wset()->get_current_workspace());
+    grid_size = {0, 0};
   }
 
   std::string format_base_name(int x, int y) {
@@ -495,101 +629,154 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
     }
   }
 
-  // Load one image into `t`; false (logged) if it is missing or unreadable.
-  static bool load_image(gl_texture_t& t, const fs::path& path) {
-    if (!fs::exists(path)) return false;
-    int iw = 0, ih = 0, comp = 0;
-    stbi_uc *data = stbi_load(path.c_str(), &iw, &ih, &comp, 4);
-    if (!data) {
-      LOGE("workspace-wallpaper: failed to load ", path.string(), ": ",
-           stbi_failure_reason());
-      return false;
+  // The file a cell shows when it has no usable slice: the manifest's line,
+  // else the pattern in the directory. Empty when there is none.
+  std::string plain_path(int x, int y) {
+    fs::path dir = fs::path(expand_home((std::string)directory));
+    auto it = manifest_map.find({x, y});
+    if (it != manifest_map.end()) {
+      const std::string& f = it->second;
+      if (!f.empty() && ((f[0] == '/') || (f[0] == '~')))
+        return expand_home(f);
+      return (dir / f).string();
     }
-
-    bool ok = upload_rgba_to_gl(t, data, iw, ih);
-    stbi_image_free(data);
-    if (!ok) LOGE("workspace-wallpaper: upload failed ", path.string());
-    return ok;
+    auto found = find_image_for_cell(dir, format_base_name(x, y));
+    return found ? found->string() : std::string();
   }
 
-  void load_all_textures() {
-    fs::path dir = fs::path(expand_home((std::string)directory));
+  struct cell_t {
+    image_ptr image;
+    bool slice = false;
+  };
 
-    for (int x = 0; x < grid_size.width; x++) {
-      for (int y = 0; y < grid_size.height; y++) {
-        textures[x][y].destroy();
+  // What every cell of a `g` grid shows: its slice where that loads, else
+  // its plain file. Two requests at most, so a plain file is decoded only
+  // for a cell that needs it.
+  std::vector<std::vector<cell_t>> resolve_cells(wf::dimensions_t g) {
+    std::vector<std::vector<cell_t>> cells(g.width,
+                                           std::vector<cell_t>(g.height));
+    const std::string who = output->handle->name;
 
+    std::set<std::string> want;
+    for (int x = 0; x < g.width; x++)
+      for (int y = 0; y < g.height; y++) {
+        auto sl = slice_map.find({x, y});
+        if (sl != slice_map.end()) want.insert(expand_home(sl->second));
+      }
+    auto slices = cache.get(want, who);
+
+    std::map<std::pair<int, int>, std::string> plain;
+    want.clear();
+    for (int x = 0; x < g.width; x++) {
+      for (int y = 0; y < g.height; y++) {
         auto sl = slice_map.find({x, y});
         if (sl != slice_map.end()) {
-          if (load_image(textures[x][y], fs::path(expand_home(sl->second)))) {
-            textures[x][y].slice = true;
+          auto it = slices.find(expand_home(sl->second));
+          if (it != slices.end()) {
+            cells[x][y] = {it->second, true};
             continue;
           }
-          LOGW("workspace-wallpaper: slice for ws ", x, ",", y, " on ",
-               output->handle->name, " unusable, falling back: ", sl->second);
+          LOGW("workspace-wallpaper: slice for ws ", x, ",", y, " on ", who,
+               " unusable, falling back: ", sl->second);
         }
-
-        std::optional<fs::path> img_path;
-        auto it = manifest_map.find({x, y});
-        if (it != manifest_map.end()) {
-          const std::string& f = it->second;
-          if (!f.empty() && ((f[0] == '/') || (f[0] == '~')))
-            img_path = fs::path(expand_home(f));
-          else
-            img_path = dir / f;
-        } else {
-          std::string base = format_base_name(x, y);
-          img_path = find_image_for_cell(dir, base);
-        }
-
-        if (!img_path || !fs::exists(*img_path)) {
-          LOGW("workspace-wallpaper: missing wallpaper for ws ", x, ",", y,
-               " -> ", img_path ? img_path->string() : std::string("(none)"));
-          continue;
-        }
-
-        load_image(textures[x][y], *img_path);
+        plain[{x, y}] = plain_path(x, y);
+        if (!plain[{x, y}].empty()) want.insert(plain[{x, y}]);
       }
     }
+    auto plains = cache.get(want, who);
 
-    output->render->damage_whole();
+    for (auto& [xy, path] : plain) {
+      auto it = plains.find(path);
+      if (it != plains.end()) {
+        cells[xy.first][xy.second] = {it->second, false};
+        continue;
+      }
+      LOGW("workspace-wallpaper: missing wallpaper for ws ", xy.first, ",",
+           xy.second, " -> ", path.empty() ? std::string("(none)") : path);
+    }
+    return cells;
   }
+
+  // Bring the nodes to the wset's grid and the current options in ONE step:
+  // everything is decoded before any node changes, so the old wallpaper is
+  // what draws until the new one is ready.
+  void apply() {
+    current_mode = parse_mode((std::string)mode_opt);
+    load_manifest();
+
+    auto g = output->wset()->get_workspace_grid_size();
+    auto cells = resolve_cells(g);
+
+    if ((g.width != grid_size.width) || (g.height != grid_size.height)) {
+      LOGI("workspace-wallpaper: ", output->handle->name, ": grid ",
+           grid_size.width, "x", grid_size.height, " -> ", g.width, "x",
+           g.height);
+      auto og = output->get_relative_geometry();
+      auto layer_root = output->node_for_layer(wf::scene::layer::BACKGROUND);
+      std::vector<std::vector<wallpaper_node_ptr>> fresh(g.width);
+      for (int x = 0; x < g.width; x++) {
+        fresh[x].resize(g.height);
+        for (int y = 0; y < g.height; y++) {
+          fresh[x][y] = std::make_shared<
+              wf::scene::workspace_wallpaper::wallpaper_node_t>(
+              x * og.width, y * og.height, og.width, og.height);
+          fresh[x][y]->black_tex = black_tex;
+        }
+      }
+      remove_nodes();
+      nodes = std::move(fresh);
+      grid_size = g;
+      for (auto& col : nodes)
+        for (auto& n : col) wf::scene::add_front(layer_root, n);
+    }
+
+    for (int x = 0; x < grid_size.width; x++)
+      for (int y = 0; y < grid_size.height; y++) {
+        nodes[x][y]->image = cells[x][y].image;
+        nodes[x][y]->slice = cells[x][y].slice;
+      }
+    cells.clear();
+
+    recompute_all();
+    cache.trim();
+  }
+
+  // Pending already? Then this is the same pass (run_once is a no-op).
+  void schedule_apply() { idle_apply.run_once(); }
 
   // Recompute node geometry AND the global cover rectangle for every cell.
   // The cover rect is fit once against the union, in global coords, so all
   // outputs sharing a cell get identical cover_* values -> seamless tiling.
   void apply_viewport(wf::point_t vp) {
-    og = output->get_relative_geometry();
+    auto og = output->get_relative_geometry();
 
     wf::geometry_t lg = output->get_layout_geometry();  // this output, global
     wf::geometry_t total = layout_union();              // whole layout, global
 
     for (int x = 0; x < grid_size.width; x++) {
       for (int y = 0; y < grid_size.height; y++) {
-        if (!nodes[x][y]) continue;
+        auto& n = nodes[x][y];
 
-        nodes[x][y]->set_size(og.width, og.height);
-        nodes[x][y]->set_position((x - vp.x) * og.width,
-                                  (y - vp.y) * og.height);
+        n->set_size(og.width, og.height);
+        n->set_position((x - vp.x) * og.width, (y - vp.y) * og.height);
 
         // A pre-cut slice IS this output's rect: no fit, no union.
-        if (textures[x][y].valid && textures[x][y].slice) {
-          nodes[x][y]->set_cover(lg.x, lg.y, lg.width, lg.height, lg.x, lg.y);
+        if (n->image && n->slice) {
+          n->set_cover(lg.x, lg.y, lg.width, lg.height, lg.x, lg.y);
           continue;
         }
 
         // Image dimensions for this cell (0,0 if not loaded -> fit_image
         // falls back to filling the span, which is fine).
-        int iw = textures[x][y].valid ? textures[x][y].width : 0;
-        int ih = textures[x][y].valid ? textures[x][y].height : 0;
+        int iw = n->image ? n->image->width : 0;
+        int ih = n->image ? n->image->height : 0;
 
         // Cover the image over the WHOLE union, in global coords. Identical on
         // every output for this cell.
         wlr_box cover = fit_image(current_mode, total.x, total.y, total.width,
                                   total.height, iw, ih);
 
-        nodes[x][y]->set_cover(cover.x, cover.y, cover.width, cover.height,
-                               lg.x, lg.y);
+        n->set_cover(cover.x, cover.y, cover.width, cover.height, lg.x, lg.y);
       }
     }
   }
@@ -600,26 +787,11 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
   }
 
   // THE GRID CAN CHANGE UNDER A RUNNING SESSION: the integrator sets it per
-  // desk (2x2 docked, 3x3 on the laptop alone), live, over IPC. Everything
-  // here is sized to the grid (a node and a texture per workspace), so a
-  // change rebuilds the lot; read once at init, a 2x2 -> 3x3 left the new
-  // workspaces with no wallpaper at all.
-  void regrid() {
-    remove_nodes();
-    for (auto& col : textures)
-      for (auto& t : col) t.destroy();
-    grid_size = output->wset()->get_workspace_grid_size();
-    textures.clear();
-    textures.resize(grid_size.width);
-    for (int x = 0; x < grid_size.width; x++)
-      textures[x].resize(grid_size.height);
-    rebuild_nodes();
-    load_all_textures();
-    recompute_all();
-  }
-
+  // desk (2x2 docked, 3x3 on the laptop alone), live, over IPC, and wayfire
+  // signals each dimension apart. The apply that follows rebuilds the nodes
+  // for the new grid; until it runs, the old nodes keep drawing.
   wf::signal::connection_t<wf::workspace_grid_changed_signal> grid_changed =
-      [=](wf::workspace_grid_changed_signal *) { regrid(); };
+      [=](wf::workspace_grid_changed_signal *) { schedule_apply(); };
 
   // A redock hands this output another wset (preserve-output), whose grid
   // and grid signal are its own: follow it.
@@ -627,7 +799,7 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
       [=](wf::workspace_set_changed_signal *) {
         grid_changed.disconnect();
         output->wset()->connect(&grid_changed);
-        regrid();
+        schedule_apply();
       };
 
   wf::signal::connection_t<wf::workspace_changed_signal> viewport_changed =
@@ -658,17 +830,7 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
           };
 
   wf::config::option_base_t::updated_callback_t cfg_changed = [=]() {
-    current_mode = parse_mode((std::string)mode_opt);
-    load_manifest();
-
-    for (int x = 0; x < grid_size.width; x++) {
-      for (int y = 0; y < grid_size.height; y++) {
-        if (nodes[x][y]) nodes[x][y]->mode = current_mode;
-      }
-    }
-
-    load_all_textures();
-    recompute_all();  // image sizes changed -> cover rects must follow
+    schedule_apply();
   };
 
  public:
@@ -680,7 +842,7 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
 
     black_tex = create_solid_rgba_texture(0, 0, 0, 255);
 
-    if (capability_users++ == 0)
+    if (users++ == 0)
       ipc->register_method("workspace-wallpaper/capabilities", capabilities);
     counted = true;
 
@@ -695,28 +857,21 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
     mode_opt.set_callback(cfg_changed);
     manifest.set_callback(cfg_changed);
 
-    grid_size = output->wset()->get_workspace_grid_size();
-    textures.resize(grid_size.width);
-    for (int x = 0; x < grid_size.width; x++)
-      textures[x].resize(grid_size.height);
-
-    current_mode = parse_mode((std::string)mode_opt);
-
-    rebuild_nodes();
-    load_manifest();
-    load_all_textures();
-    recompute_all();  // cover rects against textures we just loaded
+    idle_apply.set_callback([this] { apply(); });
+    apply();
   }
 
   void fini() override {
-    if (counted && (--capability_users == 0))
-      ipc->unregister_method("workspace-wallpaper/capabilities");
-    counted = false;
+    idle_apply.disconnect();
     grid_changed.disconnect();
     wset_changed.disconnect();
-    remove_nodes();   // before the textures they point at go
-    for (auto& col : textures)
-      for (auto& t : col) t.destroy();
+    remove_nodes();   // and with them, this output's hold on its images
+
+    if (counted && (--users == 0)) {
+      ipc->unregister_method("workspace-wallpaper/capabilities");
+      cache.clear();
+    }
+    counted = false;
 
     if (black_tex != (GLuint)-1) {
       GLuint t = black_tex;
