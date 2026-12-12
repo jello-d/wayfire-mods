@@ -50,14 +50,21 @@
 //     apply on an idle callback, so vwidth, vheight and the manifest set in
 //     one IPC call cost one pass (wayfire signals each dimension apart), and
 //     the IPC reply goes out before the work;
-//   - the apply builds the new cells and swaps them in within one callback,
-//     so the old wallpaper is drawn until the new one is ready: no black;
-//   - what is still to decode is decoded in parallel, uploaded serially.
+//   - the cells swap to their new images only once every image an output
+//     needs has landed, so the old wallpaper is drawn until the new one is
+//     ready: no black;
+//   - decoding runs on a pool of worker threads, OFF the compositor's thread
+//     (hwdp W5): every output's batch goes into the one pool, so a desk
+//     change costs its slowest image rather than the sum, and the desk keeps
+//     drawing meanwhile. Uploads happen on the compositor's thread, woken
+//     by an eventfd. The one wait left is at STARTUP, so a login shows the
+//     wallpaper with its first frame rather than the background colour;
+//     it gives up after 2s, so an image that never loads cannot hang one.
 // Bounded: an image no output uses any more is kept, most recently used
 // first, while the kept total stays within the session's peak in-use size,
 // so a re-dock to the desk just left costs no decode and memory stays under
-// twice the largest desk. The last instance's fini empties the cache, since
-// the .so may be unloaded the moment fini returns.
+// twice the largest desk. The last instance's fini joins the workers and
+// empties the cache, since the .so may be unloaded the moment fini returns.
 
 #include <wayfire/plugin.hpp>
 #include <wayfire/per-output-plugin.hpp>
@@ -75,19 +82,25 @@
 #include <wayfire/plugins/ipc/ipc-method-repository.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <sys/eventfd.h>
+#include <unistd.h>
+#include <wayland-server-core.h>
 
 // Image loading (JPEG/PNG/etc). v2.30 keeps its failure reason thread-local,
 // and nothing here sets its global flags, so decoding is thread-safe.
@@ -165,110 +178,207 @@ static std::shared_ptr<wall_image_t> upload_rgba_to_gl(const uint8_t *rgba,
   return out;
 }
 
-// The images every instance draws, by path. See the header for the rules.
+// The images every instance draws, by path, decoded by a pool of worker
+// threads and uploaded on the compositor's thread. See the header.
 class image_cache_t {
-  struct entry_t {
-    fs::file_time_type mtime;
-    uintmax_t size = 0;
-    std::shared_ptr<wall_image_t> image;
-    uint64_t used = 0;  // the request that last wanted it
+ public:
+  enum class state_t { READY, FAILED, PENDING };
+
+  // Told, on the compositor's thread, each time decoded images land.
+  struct listener_t {
+    virtual void images_landed() = 0;
+    virtual ~listener_t() = default;
   };
 
-  struct decoded_t {
+ private:
+  struct stamp_t {
+    fs::file_time_type mtime;
+    uintmax_t size = 0;
+    bool operator==(const stamp_t& o) const {
+      return (mtime == o.mtime) && (size == o.size);
+    }
+  };
+
+  struct entry_t {
+    stamp_t stamp;
+    std::shared_ptr<wall_image_t> image;  // null: this file failed to load
+    uint64_t used = 0;                    // when it was last wanted
+  };
+
+  struct job_t {
+    std::string path;
+    stamp_t stamp;
+  };
+
+  struct result_t {
+    std::string path;
+    stamp_t stamp;
     stbi_uc *px = nullptr;
     int w = 0, h = 0;
     std::string error;
   };
 
+  // The compositor's thread only.
   std::map<std::string, entry_t> entries;
+  std::map<std::string, stamp_t> inflight;
+  std::set<listener_t*> listeners;
   uint64_t clock = 0;
   size_t peak_in_use = 0;
+  std::vector<std::thread> workers;
+  int wake_fd = -1;
+  wl_event_source *wake_src = nullptr;
 
-  static void decode_all(const std::vector<std::string>& paths,
-                         std::vector<decoded_t>& out) {
-    out.assign(paths.size(), {});
-    std::atomic<size_t> next{0};
-    auto work = [&] {
-      for (size_t i; (i = next++) < paths.size();) {
-        int comp = 0;
-        out[i].px = stbi_load(paths[i].c_str(), &out[i].w, &out[i].h, &comp,
-                              4);
-        if (!out[i].px) out[i].error = stbi_failure_reason();
+  // Shared with the workers, under `mu`.
+  std::mutex mu;
+  std::condition_variable work_cv;  // a job arrived, or stop
+  std::condition_variable done_cv;  // a result arrived
+  std::deque<job_t> jobs;
+  std::vector<result_t> results;
+  bool stopping = false;
+
+  void work() {
+    for (;;) {
+      job_t job;
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        work_cv.wait(lk, [&] { return stopping || !jobs.empty(); });
+        if (stopping) return;
+        job = std::move(jobs.front());
+        jobs.pop_front();
       }
-    };
+      result_t r;
+      r.path = job.path;
+      r.stamp = job.stamp;
+      int comp = 0;
+      r.px = stbi_load(job.path.c_str(), &r.w, &r.h, &comp, 4);
+      if (!r.px) r.error = stbi_failure_reason();
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        results.push_back(std::move(r));
+      }
+      done_cv.notify_all();
+      uint64_t one = 1;
+      if (write(wake_fd, &one, sizeof(one)) < 0) {
+        // EAGAIN: the counter is already non-zero, so a wake is pending
+      }
+    }
+  }
 
+  static int on_wake(int fd, uint32_t, void *data) {
+    uint64_t n;
+    if (read(fd, &n, sizeof(n)) < 0) {
+      // EAGAIN: a drain() landed these already
+    }
+    static_cast<image_cache_t*>(data)->land();
+    return 0;
+  }
+
+  void start() {
+    if (!workers.empty()) return;
+    wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    wake_src = wl_event_loop_add_fd(wf::get_core().ev_loop, wake_fd,
+                                    WL_EVENT_READABLE, on_wake, this);
     unsigned cores = std::thread::hardware_concurrency();
-    size_t n = std::min<size_t>(paths.size(),
-                                std::max(1u, std::min(8u, cores)));
-    std::vector<std::thread> pool;
-    for (size_t t = 1; t < n; t++) pool.emplace_back(work);
-    work();
-    for (auto& t : pool) t.join();
+    unsigned n = std::max(1u, std::min(8u, cores));
+    stopping = false;
+    for (unsigned i = 0; i < n; i++)
+      workers.emplace_back([this] { work(); });
+  }
+
+  // Upload what the workers finished, then tell every instance.
+  void land() {
+    std::vector<result_t> done;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      done.swap(results);
+    }
+    if (done.empty()) return;
+
+    for (auto& r : done) {
+      auto it = inflight.find(r.path);
+      if ((it == inflight.end()) || !(it->second == r.stamp)) {
+        // The file changed again meanwhile; a newer decode is running.
+        if (r.px) stbi_image_free(r.px);
+        continue;
+      }
+      inflight.erase(it);
+
+      std::shared_ptr<wall_image_t> image;
+      if (r.px) {
+        image = upload_rgba_to_gl(r.px, r.w, r.h);
+        stbi_image_free(r.px);
+        if (!image) LOGE("workspace-wallpaper: upload failed ", r.path);
+      } else {
+        LOGE("workspace-wallpaper: failed to load ", r.path, ": ", r.error);
+      }
+      entries[r.path] = {r.stamp, image, ++clock};
+    }
+
+    auto copy = listeners;
+    for (auto l : copy)
+      if (listeners.count(l)) l->images_landed();
   }
 
  public:
-  // Every path in `want` that names a readable image, decoding the ones not
-  // cached (or changed on disk since). An unusable path is left out, and the
-  // caller says what it meant to draw there.
-  std::map<std::string, image_ptr> get(const std::set<std::string>& want,
-                                       const std::string& who) {
-    clock++;
-    std::map<std::string, image_ptr> got;
-    std::vector<std::string> todo;
-    std::vector<std::pair<fs::file_time_type, uintmax_t>> stamps;
+  void listen(listener_t *l) { listeners.insert(l); }
+  void unlisten(listener_t *l) { listeners.erase(l); }
 
-    for (auto& path : want) {
-      std::error_code ec;
-      auto mtime = fs::last_write_time(path, ec);
-      uintmax_t size = ec ? 0 : fs::file_size(path, ec);
-      if (ec) continue;
+  // Where `path` stands now. READY fills `out`; PENDING means a decode is
+  // running, started by this call (counted in `started`) or joined; FAILED
+  // means it is missing or cannot be decoded, until the file changes.
+  state_t want(const std::string& path, image_ptr& out, int& started) {
+    out = nullptr;
+    std::error_code ec;
+    stamp_t st;
+    st.mtime = fs::last_write_time(path, ec);
+    if (!ec) st.size = fs::file_size(path, ec);
+    if (ec) return state_t::FAILED;
 
-      auto it = entries.find(path);
-      if ((it != entries.end()) && (it->second.mtime == mtime) &&
-          (it->second.size == size)) {
-        it->second.used = clock;
-        got[path] = it->second.image;
-        continue;
-      }
-      todo.push_back(path);
-      stamps.push_back({mtime, size});
+    auto it = entries.find(path);
+    if ((it != entries.end()) && (it->second.stamp == st)) {
+      it->second.used = ++clock;
+      out = it->second.image;
+      return out ? state_t::READY : state_t::FAILED;
     }
-    if (todo.empty()) return got;
+    auto f = inflight.find(path);
+    if ((f != inflight.end()) && (f->second == st)) return state_t::PENDING;
 
-    auto t0 = std::chrono::steady_clock::now();
-    std::vector<decoded_t> px;
-    decode_all(todo, px);
-
-    for (size_t i = 0; i < todo.size(); i++) {
-      if (!px[i].px) {
-        LOGE("workspace-wallpaper: failed to load ", todo[i], ": ",
-             px[i].error);
-        entries.erase(todo[i]);
-        continue;
-      }
-      auto image = upload_rgba_to_gl(px[i].px, px[i].w, px[i].h);
-      stbi_image_free(px[i].px);
-      if (!image) {
-        LOGE("workspace-wallpaper: upload failed ", todo[i]);
-        continue;
-      }
-      entries[todo[i]] = {stamps[i].first, stamps[i].second, image, clock};
-      got[todo[i]] = image;
+    start();
+    inflight[path] = st;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      jobs.push_back({path, st});
     }
-
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t0).count();
-    LOGI("workspace-wallpaper: ", who, ": decoded ", todo.size(), " of ",
-         want.size(), " images in ", ms, " ms");
-    return got;
+    work_cv.notify_one();
+    started++;
+    return state_t::PENDING;
   }
 
-  // Forget what no instance draws, past the bound in the header. Call it
-  // once the caller's own references are in the nodes, not before.
+  // Wait HERE until nothing is in flight, landing each batch as it comes
+  // (and any decode a listener starts on landing), for at most `limit`:
+  // an image that never finishes (a FIFO, a hung mount) must not hang the
+  // caller, and what is still decoding then lands the usual way.
+  void drain(std::chrono::milliseconds limit) {
+    auto until = std::chrono::steady_clock::now() + limit;
+    while (!inflight.empty()) {
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!done_cv.wait_until(lk, until, [&] { return !results.empty(); }))
+          return;
+      }
+      land();
+    }
+  }
+
+  // Forget what no instance draws, past the bound in the header. An
+  // instance holds what it is gathering, so nothing it waits on goes. A
+  // failure is kept (it is a path, not a texture), so a broken file is not
+  // decoded again on every landing.
   void trim() {
     size_t in_use = 0;
     std::vector<std::map<std::string, entry_t>::iterator> idle;
     for (auto it = entries.begin(); it != entries.end(); ++it) {
+      if (!it->second.image) continue;
       if (it->second.image.use_count() > 1)
         in_use += it->second.image->bytes();
       else
@@ -289,8 +399,30 @@ class image_cache_t {
     }
   }
 
-  void clear() {
+  // Join the workers (a decode in progress finishes first) and drop
+  // everything: the last instance's fini, before the .so can go.
+  void shutdown() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      stopping = true;
+      jobs.clear();
+    }
+    work_cv.notify_all();
+    for (auto& t : workers) t.join();
+    workers.clear();
+    for (auto& r : results)
+      if (r.px) stbi_image_free(r.px);
+    results.clear();
+    stopping = false;
+
+    if (wake_src) wl_event_source_remove(wake_src);
+    wake_src = nullptr;
+    if (wake_fd >= 0) close(wake_fd);
+    wake_fd = -1;
+
+    inflight.clear();
     entries.clear();
+    listeners.clear();
     peak_in_use = 0;
   }
 };
@@ -491,7 +623,8 @@ void wallpaper_render_instance_t::render(
 using wallpaper_node_ptr =
     std::shared_ptr<wf::scene::workspace_wallpaper::wallpaper_node_t>;
 
-class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
+class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t,
+                                    public image_cache_t::listener_t {
   wf::option_wrapper_t<std::string> directory{"workspace-wallpaper/directory"};
   wf::option_wrapper_t<std::string> pattern{"workspace-wallpaper/pattern"};
   wf::option_wrapper_t<std::string> mode_opt{"workspace-wallpaper/mode"};
@@ -500,7 +633,7 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
   GLuint black_tex = (GLuint)-1;
 
   // State shared by every output's instance: the first to start registers
-  // the IPC method, the last to stop removes it and empties the cache (any
+  // the IPC method, the last to stop removes it and shuts the cache (any
   // one unregistering removes it for all, so the count is the point). The
   // capability is about the code, not an output, so which instance's
   // handler is installed does not matter.
@@ -644,102 +777,161 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
     return found ? found->string() : std::string();
   }
 
-  struct cell_t {
-    image_ptr image;
-    bool slice = false;
+  // A wallpaper being prepared: what this output's cells will show once
+  // every image they name has landed. Holding the images gathered so far
+  // keeps the cache from trimming them while the rest decode.
+  struct pending_t {
+    wf::dimensions_t grid;
+    bool plain_phase = false;  // slices settled; now the plain fallbacks
+    int started = 0;           // decodes this output started
+    std::set<std::string> asked;
+    std::map<std::string, image_ptr> got;
+    std::map<std::pair<int, int>, std::string> plain;
+    std::chrono::steady_clock::time_point t0;
   };
+  std::optional<pending_t> pending;
 
-  // What every cell of a `g` grid shows: its slice where that loads, else
-  // its plain file. Two requests at most, so a plain file is decoded only
-  // for a cell that needs it.
-  std::vector<std::vector<cell_t>> resolve_cells(wf::dimensions_t g) {
-    std::vector<std::vector<cell_t>> cells(g.width,
-                                           std::vector<cell_t>(g.height));
-    const std::string who = output->handle->name;
+  // Ask for every path; true once none of them is still decoding. A path
+  // that fails stays out of `got`, and finish() says what it meant to draw.
+  bool gather(const std::vector<std::string>& paths) {
+    bool waiting = false;
+    for (auto& p : paths) {
+      if (p.empty() || pending->got.count(p)) continue;
+      pending->asked.insert(p);
+      image_ptr img;
+      auto st = cache.want(p, img, pending->started);
+      if (st == image_cache_t::state_t::READY)
+        pending->got[p] = img;
+      else if (st == image_cache_t::state_t::PENDING)
+        waiting = true;
+    }
+    return !waiting;
+  }
 
-    std::set<std::string> want;
+  // Each cell's slice where it loads, else its plain file: the slices are
+  // settled first, so a plain file is decoded only for a cell that needs it.
+  void progress() {
+    if (!pending) return;
+    auto g = pending->grid;
+
+    std::vector<std::string> paths;
     for (int x = 0; x < g.width; x++)
       for (int y = 0; y < g.height; y++) {
         auto sl = slice_map.find({x, y});
-        if (sl != slice_map.end()) want.insert(expand_home(sl->second));
+        if (sl != slice_map.end()) paths.push_back(expand_home(sl->second));
       }
-    auto slices = cache.get(want, who);
+    if (!gather(paths)) return;
 
-    std::map<std::pair<int, int>, std::string> plain;
-    want.clear();
-    for (int x = 0; x < g.width; x++) {
-      for (int y = 0; y < g.height; y++) {
+    if (!pending->plain_phase) {
+      pending->plain_phase = true;
+      for (int x = 0; x < g.width; x++)
+        for (int y = 0; y < g.height; y++) {
+          auto sl = slice_map.find({x, y});
+          if ((sl == slice_map.end()) ||
+              !pending->got.count(expand_home(sl->second)))
+            pending->plain[{x, y}] = plain_path(x, y);
+        }
+    }
+    paths.clear();
+    for (auto& [xy, path] : pending->plain) paths.push_back(path);
+    if (!gather(paths)) return;
+
+    finish();
+  }
+
+  // Every image has landed (or failed): swap them all in at once.
+  void finish() {
+    auto& p = *pending;
+    const std::string who = output->handle->name;
+    if ((p.grid.width != grid_size.width) ||
+        (p.grid.height != grid_size.height))
+      rebuild_nodes(p.grid);
+
+    for (int x = 0; x < grid_size.width; x++) {
+      for (int y = 0; y < grid_size.height; y++) {
+        auto& n = nodes[x][y];
         auto sl = slice_map.find({x, y});
         if (sl != slice_map.end()) {
-          auto it = slices.find(expand_home(sl->second));
-          if (it != slices.end()) {
-            cells[x][y] = {it->second, true};
+          auto it = p.got.find(expand_home(sl->second));
+          if (it != p.got.end()) {
+            n->image = it->second;
+            n->slice = true;
             continue;
           }
           LOGW("workspace-wallpaper: slice for ws ", x, ",", y, " on ", who,
                " unusable, falling back: ", sl->second);
         }
-        plain[{x, y}] = plain_path(x, y);
-        if (!plain[{x, y}].empty()) want.insert(plain[{x, y}]);
+        const std::string& path = p.plain[{x, y}];
+        auto it = p.got.find(path);
+        n->image = (it != p.got.end()) ? it->second : nullptr;
+        n->slice = false;
+        if (!n->image)
+          LOGW("workspace-wallpaper: missing wallpaper for ws ", x, ",", y,
+               " -> ", path.empty() ? std::string("(none)") : path);
       }
     }
-    auto plains = cache.get(want, who);
 
-    for (auto& [xy, path] : plain) {
-      auto it = plains.find(path);
-      if (it != plains.end()) {
-        cells[xy.first][xy.second] = {it->second, false};
-        continue;
-      }
-      LOGW("workspace-wallpaper: missing wallpaper for ws ", xy.first, ",",
-           xy.second, " -> ", path.empty() ? std::string("(none)") : path);
+    if (p.started > 0) {
+      auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - p.t0).count();
+      LOGI("workspace-wallpaper: ", who, ": decoded ", p.started, " of ",
+           p.asked.size(), " images in ", ms, " ms");
     }
-    return cells;
+    pending.reset();
+    recompute_all();
+    cache.trim();
   }
 
-  // Bring the nodes to the wset's grid and the current options in ONE step:
-  // everything is decoded before any node changes, so the old wallpaper is
-  // what draws until the new one is ready.
+  // Nodes for grid `g`, each starting with what the same cell showed
+  // before (nothing for a new cell): the cells change once, at finish().
+  void rebuild_nodes(wf::dimensions_t g) {
+    LOGI("workspace-wallpaper: ", output->handle->name, ": grid ",
+         grid_size.width, "x", grid_size.height, " -> ", g.width, "x",
+         g.height);
+    auto og = output->get_relative_geometry();
+    auto layer_root = output->node_for_layer(wf::scene::layer::BACKGROUND);
+    std::vector<std::vector<wallpaper_node_ptr>> fresh(g.width);
+    for (int x = 0; x < g.width; x++) {
+      fresh[x].resize(g.height);
+      for (int y = 0; y < g.height; y++) {
+        auto n = std::make_shared<
+            wf::scene::workspace_wallpaper::wallpaper_node_t>(
+            x * og.width, y * og.height, og.width, og.height);
+        n->black_tex = black_tex;
+        if ((x < grid_size.width) && (y < grid_size.height)) {
+          n->image = nodes[x][y]->image;
+          n->slice = nodes[x][y]->slice;
+        }
+        fresh[x][y] = n;
+      }
+    }
+    remove_nodes();
+    nodes = std::move(fresh);
+    grid_size = g;
+    for (auto& col : nodes)
+      for (auto& n : col) wf::scene::add_front(layer_root, n);
+  }
+
+  // Bring this output to the wset's grid and the current options. The
+  // grid follows at once (a cell just revealed must have a node); the
+  // images follow when every one this output needs has landed.
   void apply() {
     current_mode = parse_mode((std::string)mode_opt);
     load_manifest();
 
     auto g = output->wset()->get_workspace_grid_size();
-    auto cells = resolve_cells(g);
-
     if ((g.width != grid_size.width) || (g.height != grid_size.height)) {
-      LOGI("workspace-wallpaper: ", output->handle->name, ": grid ",
-           grid_size.width, "x", grid_size.height, " -> ", g.width, "x",
-           g.height);
-      auto og = output->get_relative_geometry();
-      auto layer_root = output->node_for_layer(wf::scene::layer::BACKGROUND);
-      std::vector<std::vector<wallpaper_node_ptr>> fresh(g.width);
-      for (int x = 0; x < g.width; x++) {
-        fresh[x].resize(g.height);
-        for (int y = 0; y < g.height; y++) {
-          fresh[x][y] = std::make_shared<
-              wf::scene::workspace_wallpaper::wallpaper_node_t>(
-              x * og.width, y * og.height, og.width, og.height);
-          fresh[x][y]->black_tex = black_tex;
-        }
-      }
-      remove_nodes();
-      nodes = std::move(fresh);
-      grid_size = g;
-      for (auto& col : nodes)
-        for (auto& n : col) wf::scene::add_front(layer_root, n);
+      rebuild_nodes(g);
+      recompute_all();
     }
 
-    for (int x = 0; x < grid_size.width; x++)
-      for (int y = 0; y < grid_size.height; y++) {
-        nodes[x][y]->image = cells[x][y].image;
-        nodes[x][y]->slice = cells[x][y].slice;
-      }
-    cells.clear();
-
-    recompute_all();
-    cache.trim();
+    pending.emplace();
+    pending->grid = g;
+    pending->t0 = std::chrono::steady_clock::now();
+    progress();
   }
+
+  void images_landed() override { progress(); }
 
   // Pending already? Then this is the same pass (run_once is a no-op).
   void schedule_apply() { idle_apply.run_once(); }
@@ -857,11 +1049,19 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
     mode_opt.set_callback(cfg_changed);
     manifest.set_callback(cfg_changed);
 
+    cache.listen(this);
     idle_apply.set_callback([this] { apply(); });
     apply();
+    // At startup, wait for the first wallpaper here (bounded), so the first
+    // frame has it; afterwards (a hotplug, a plugin reload) it lands when
+    // ready.
+    if (wf::get_core().get_current_state() != wf::compositor_state_t::RUNNING)
+      cache.drain(std::chrono::seconds(2));
   }
 
   void fini() override {
+    cache.unlisten(this);
+    pending.reset();
     idle_apply.disconnect();
     grid_changed.disconnect();
     wset_changed.disconnect();
@@ -869,7 +1069,7 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t {
 
     if (counted && (--users == 0)) {
       ipc->unregister_method("workspace-wallpaper/capabilities");
-      cache.clear();
+      cache.shutdown();
     }
     counted = false;
 

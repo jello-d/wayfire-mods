@@ -151,6 +151,16 @@
 #                   is checked against the disk (a guard on the cache:
 #                   stock draws it new too, and fails only for want of the
 #                   decode line)
+#   wallpaper-async the desk keeps answering while images decode: a request
+#                   sent right after a set that starts a decode is answered
+#                   in under half the time that decode takes (hwdp W5; a
+#                   decode on the compositor's thread holds the request
+#                   for all of it)
+#   wallpaper-first-frame at startup the first wallpaper is waited for, so
+#                   a login's first frame has it (async there would show
+#                   the background colour first: a blip at every login),
+#                   but for 2s at most: an image held 4s at open delays
+#                   the first IPC answer ~2s, then lands by itself
 #   filters-output  a view shader set on a window on HEADLESS-2, that output
 #                   then switched off (which FREES wayfire's output): the
 #                   shader replaced still renders on the window's new output,
@@ -1798,6 +1808,20 @@ _ws_px() {
   sleep 0.6
   out_px HEADLESS-1 0.5 0.5
 }
+# bigpng <file> <n>: a 4000x4000 PNG that stb takes ~60ms to decode, made
+# distinct per n so two are two decodes
+bigpng() {
+  python3 -I -c 'import struct, sys, zlib
+w = h = 4000; n = int(sys.argv[2])
+row = bytes((x * 7 + (x >> 3) + n) & 255 for x in range(w * 3))
+raw = b"".join(b"\0" + row[y % 97:] + row[:y % 97] for y in range(h))
+def chunk(k, d):
+    return (struct.pack(">I", len(d)) + k + d
+            + struct.pack(">I", zlib.crc32(k + d)))
+open(sys.argv[1], "wb").write(b"\x89PNG\r\n\x1a\n"
+    + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+    + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))' "$@"
+}
 session_wallcache() {
   _w=$T/wallc; mkdir -p "$_w"
   ppm "$_w/r.ppm" 64 64 "255 0 0"; ppm "$_w/g.ppm" 64 64 "0 255 0"
@@ -1855,6 +1879,62 @@ session_wallcache() {
   _px=$(_ws_px 1 0)
   [ "$_px" = "255 255 0" ] && [ "$(_decodes)" = 3 ]
   check wallpaper-recut $? "(1,0) after the re-cut [$_px], decodes $(_decodes)"
+
+  # The desk keeps drawing while images decode (hwdp W5): a request sent
+  # right after the set is answered long before the decode it started
+  # has landed. Two 4000x4000 PNGs, ~60ms each for stb.
+  bigpng "$_w/big1.png" 1; bigpng "$_w/big2.png" 2
+  printf '%s\n' "0 0 $_w/big1.png" "1 0 $_w/big2.png" '0 1 b.ppm' \
+    '1 1 w.ppm' > "$_w/d.map"
+  _rtt=$(python3 -I "$HERE/test/live-setping" "$SOCK" \
+    "{\"workspace-wallpaper/manifest\": \"$_w/d.map\"}")
+  sleep 1
+  _dms=$(grep -o 'decoded [0-9]* of [0-9]* images in [0-9]* ms' \
+    "$S/wf.log" | tail -1 | awk '{print $(NF-1)}')
+  [ -n "$_rtt" ] && [ -n "$_dms" ] && [ "$_dms" -ge 40 ] &&
+    [ "$_rtt" -lt "$((_dms / 2))" ]
+  check wallpaper-async $? "a request right after the set answered in \
+${_rtt:-?} ms; the decode it started took ${_dms:-?} ms"
+  _live_stop
+}
+
+# --- wallpaper-first-frame: a login shows the wallpaper at once (W5) ------
+# Its one image is held 4s at open (test/live-slowopen.c): startup must
+# WAIT for it, but only 2s (the bound), and it must land when it can.
+session_wallfirst() {
+  _w=$T/wallf; mkdir -p "$_w"
+  python3 -I -c 'import struct, sys, zlib
+w, h = 64, 64
+raw = (b"\0" + b"\0\xff\0" * w) * h
+def chunk(k, d):
+    return (struct.pack(">I", len(d)) + k + d
+            + struct.pack(">I", zlib.crc32(k + d)))
+open(sys.argv[1], "wb").write(b"\x89PNG\r\n\x1a\n"
+    + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+    + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))' \
+    "$_w/green.png"
+  cc -shared -fPIC -o "$T/slowopen.so" "$HERE/test/live-slowopen.c" -ldl \
+    || fail "could not build the slowopen preload"
+  printf '%s\n' "0 0 $_w/green.png" > "$_w/f.map"
+  printf '%s\n' '[core]' 'plugins = ipc ipc-rules workspace-wallpaper' \
+    'xwayland = false' 'vwidth = 1' 'vheight = 1' '' \
+    '[workspace-wallpaper]' "manifest = $_w/f.map" '' \
+    '[output:HEADLESS-1]' 'mode = 1280x720@60000' 'position = 0,0' \
+    > "$T/wallfirst.ini"
+  _t0=$(date +%s%N)
+  WF_ENV="LD_PRELOAD=$T/slowopen.so WFM_SLOWOPEN=$_w/green.png"
+  WF_ENV="$WF_ENV WFM_SLOWOPEN_MS=4000"
+  start_wayfire "$T/s17" "$T/wallfirst.ini" 1
+  WF_ENV=
+  _ms=$(( ($(date +%s%N) - _t0) / 1000000 ))
+  _i=0; _px=
+  until [ "$_px" = "0 255 0" ] || [ "$_i" -ge 30 ]; do
+    _i=$((_i + 1)); sleep 0.2; _px=$(pixel 640 360)
+  done
+  [ "$_ms" -ge 1800 ] && [ "$_ms" -lt 3500 ] && [ "$_px" = "0 255 0" ]
+  check wallpaper-first-frame $? "first IPC answer after ${_ms} ms, its
+    image held 4000 ms at open (want ~2000: waited, and bounded), then
+    the centre once it landed [$_px]"
   _live_stop
 }
 
@@ -2017,6 +2097,7 @@ session_awake
 session_annograd
 session_wallslice
 session_wallcache
+session_wallfirst
 session_filtersout
 session_capteardown
 [ "$FAILS" = 0 ] || fail "$FAILS live check(s) failed against $P"
