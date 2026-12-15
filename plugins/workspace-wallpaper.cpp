@@ -650,6 +650,14 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t,
   // The grid of `nodes`, which may lag the wset's grid until the next apply.
   wf::dimensions_t grid_size{0, 0};
   std::vector<std::vector<wallpaper_node_ptr>> nodes;
+  // Every cell's node hangs under ONE container, swapped in and out of the
+  // scene whole. Each node added to or removed from a live scene makes core
+  // regenerate the output's render instances, and while vswitch slides (a
+  // workspace wall in the scene) each regeneration rebuilds every
+  // workspace's stream: ~6 ms apiece on a dock, so a cell-by-cell regrid of
+  // three outputs held the compositor ~250 ms (hwdp W5). Filled while
+  // detached, a new grid costs one removal and one addition.
+  std::shared_ptr<wf::scene::floating_inner_node_t> root;
 
   fit_mode_t current_mode = fit_mode_t::FILL;
   std::map<std::pair<int, int>, std::string> manifest_map;
@@ -695,9 +703,8 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t,
   // Take every node OUT OF THE SCENE, not just out of our vector: the scene
   // holds its own reference to each node, and with it the node's image.
   void remove_nodes() {
-    for (auto& col : nodes)
-      for (auto& n : col)
-        if (n) wf::scene::remove_child(n);
+    if (root) wf::scene::remove_child(root);
+    root.reset();
     nodes.clear();
     grid_size = {0, 0};
   }
@@ -905,11 +912,14 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t,
         fresh[x][y] = n;
       }
     }
+    auto box = std::make_shared<wf::scene::floating_inner_node_t>(false);
+    for (auto& col : fresh)
+      for (auto& n : col) wf::scene::add_front(box, n);
     remove_nodes();
     nodes = std::move(fresh);
     grid_size = g;
-    for (auto& col : nodes)
-      for (auto& n : col) wf::scene::add_front(layer_root, n);
+    root = box;
+    wf::scene::add_front(layer_root, root);
   }
 
   // Bring this output to the wset's grid and the current options. The

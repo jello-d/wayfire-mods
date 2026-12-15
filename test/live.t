@@ -2082,6 +2082,44 @@ session_annograd() {
   _live_stop
 }
 
+# surface-names: a label pinned on is drawn, is rebuilt for a grid set
+# with both keys in one call (one deferred rebuild into one container,
+# hwdp W5) and follows the workspace, and pinned off is gone. The box and
+# the text are both red, so any pixel inside the label reads red.
+session_names() {
+  printf '%s\n' '[core]' 'plugins = ipc ipc-rules vswitch surface-names' \
+    'xwayland = false' 'vwidth = 2' 'vheight = 2' '' \
+    '[output:HEADLESS-1]' 'mode = 1280x720@60000' '' \
+    '[surface-names]' 'background_color = \#FF0000FF' \
+    'text_color = \#FF0000FF' 'position = center' \
+    'HEADLESS-1_workspace_1_1 = 0 0 1 1 named' > "$T/names.ini"
+  start_wayfire "$T/s18" "$T/names.ini" 1
+  _o=$(jpy "d[0]['id']" < "$S/outputs.json")
+  ipc surface-names/toggle '{}' > /dev/null 2>&1; sleep 0.6
+  _on=$(out_px HEADLESS-1 0.5 0.5)
+  _seen=
+  for _g in "3 3 2 2" "2 2 1 1"; do
+    # shellcheck disable=SC2086  # four numbers
+    set -- $_g
+    ipc wayfire/set-config-options \
+      "{\"core/vwidth\": $1, \"core/vheight\": $2}" > /dev/null
+    ipc vswitch/set-workspace \
+      "{\"x\": $3, \"y\": $4, \"output-id\": $_o}" > /dev/null 2>&1
+    sleep 0.6
+    _seen="$_seen ${1}x$2@($3,$4)[$(out_px HEADLESS-1 0.5 0.5)]"
+  done
+  ipc surface-names/toggle '{}' > /dev/null 2>&1; sleep 1.2
+  _off=$(out_px HEADLESS-1 0.5 0.5)
+  _want=" 3x3@(2,2)[255 0 0] 2x2@(1,1)[255 0 0]"
+  if alive && [ "$_on" = "255 0 0" ] && [ "$_seen" = "$_want" ] \
+    && [ "$_off" != "255 0 0" ]
+  then check names-pinned 0 "on [$_on],$_seen, off [$_off]"
+  else check names-pinned 1 "on [$_on],$_seen, off [$_off]; want
+    on red, red after each regrid, off not red"
+  fi
+  _live_stop
+}
+
 write_fixtures
 session_scale
 session_main
@@ -2100,5 +2138,6 @@ session_wallcache
 session_wallfirst
 session_filtersout
 session_capteardown
+session_names
 [ "$FAILS" = 0 ] || fail "$FAILS live check(s) failed against $P"
 pass "$CHECKS checks against $P"

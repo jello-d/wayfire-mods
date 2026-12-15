@@ -167,6 +167,20 @@ class surface_names_output_t : public wf::per_output_plugin_instance_t
     wf::wl_timer<false> timer;
     bool hook_set = false;
     std::vector<std::shared_ptr<label_node_t>> nodes;
+    // Every label hangs under ONE container, added to and removed from the
+    // scene whole. Each node added to or removed from a live scene makes
+    // core regenerate the output's render instances, and while vswitch
+    // slides (a workspace wall in the scene) each regeneration rebuilds
+    // every workspace's stream: ~6 ms apiece on a dock. A desk change sets
+    // the grid mid-slide, and label by label that held the compositor
+    // ~600 ms inside the set (hwdp W5). Filled while detached, a rebuild
+    // costs one removal and one addition.
+    std::shared_ptr<wf::scene::floating_inner_node_t> root;
+    // Rebuilds wait for the loop to go idle: one IPC set changes vwidth,
+    // vheight and labels apart, each with its own signal or callback, and
+    // a rebuild per key paid for each. Set the callback once; run_once()
+    // on a pending call is a no-op (a set_callback would disconnect it).
+    wf::wl_idle_call idle_rebuild;
 
     wf::option_wrapper_t<std::string> font{"surface-names/font"};
     wf::option_wrapper_t<std::string> position{"surface-names/position"};
@@ -188,6 +202,7 @@ class surface_names_output_t : public wf::per_output_plugin_instance_t
     void init() override
     {
         alpha_fade.set(0, 0);
+        idle_rebuild.set_callback([=] () { rebuild(); });
         output->wset()->connect(&grid_changed);
         output->connect(&workarea_changed);
         output->connect(&viewport_changed);
@@ -209,6 +224,7 @@ class surface_names_output_t : public wf::per_output_plugin_instance_t
     void fini() override
     {
         deactivate();
+        idle_rebuild.disconnect();
         grid_changed.disconnect();
         viewport_change_request.disconnect();
         viewport_changed.disconnect();
@@ -286,6 +302,7 @@ class surface_names_output_t : public wf::per_output_plugin_instance_t
 
     void build_nodes()
     {
+        root = std::make_shared<wf::scene::floating_inner_node_t>(false);
         auto grid = output->wset()->get_workspace_grid_size();
         auto all  = entries();
         for (int y = 0; y < grid.height; y++)
@@ -310,6 +327,9 @@ class surface_names_output_t : public wf::per_output_plugin_instance_t
                 }
             }
         }
+
+        wf::scene::add_front(
+            output->node_for_layer(wf::scene::layer::OVERLAY), root);
     }
 
     void add_node(wf::point_t ws, const entry_t& e)
@@ -317,8 +337,7 @@ class surface_names_output_t : public wf::per_output_plugin_instance_t
         auto node = std::make_shared<label_node_t>(ws);
         node->label->text = e.text;
         render_label(node->label, region_of(e));
-        wf::scene::add_front(
-            output->node_for_layer(wf::scene::layer::OVERLAY), node);
+        wf::scene::add_front(root, node);
         nodes.push_back(node);
     }
 
@@ -449,11 +468,12 @@ class surface_names_output_t : public wf::per_output_plugin_instance_t
 
     void clear_nodes()
     {
-        for (auto& n : nodes)
+        if (root)
         {
-            wf::scene::remove_child(n);
+            wf::scene::remove_child(root);
         }
 
+        root.reset();
         nodes.clear();
     }
 
@@ -499,14 +519,19 @@ class surface_names_output_t : public wf::per_output_plugin_instance_t
         output->render->damage_whole();
     }
 
+    void rebuild_soon()
+    {
+        idle_rebuild.run_once();
+    }
+
     wf::config::option_base_t::updated_callback_t option_changed =
-        [=] () { rebuild(); };
+        [=] () { rebuild_soon(); };
 
     wf::signal::connection_t<wf::workspace_grid_changed_signal> grid_changed =
-        [=] (wf::workspace_grid_changed_signal*) { rebuild(); };
+        [=] (wf::workspace_grid_changed_signal*) { rebuild_soon(); };
 
     wf::signal::connection_t<wf::workarea_changed_signal> workarea_changed =
-        [=] (wf::workarea_changed_signal*) { rebuild(); };
+        [=] (wf::workarea_changed_signal*) { rebuild_soon(); };
 
     wf::signal::connection_t<wf::workspace_change_request_signal>
     viewport_change_request =
