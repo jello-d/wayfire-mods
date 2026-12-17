@@ -1,0 +1,23 @@
+--- a/src/view/xdg-shell/xdg-toplevel.cpp
++++ b/src/view/xdg-shell/xdg-toplevel.cpp
+@@ -191,6 +191,20 @@
+         return;
+     }
+ 
++    // wayfire-mods (xdg-stale-commit): a client that has not yet acked the
++    // newest configure we sent is BEHIND, not resizing itself. Its transaction
++    // timed out waiting (a window that is not drawing: hidden, throttled), and
++    // this commit is a frame drawn at its old size before it read the queue.
++    // Adopting that size would send it a configure for the old size, which it
++    // then obeys over ours. Show the frame, keep our geometry, wait for the ack.
++    if (this->toplevel->base->current.configure_serial < this->target_configure)
++    {
++        LOGC(VIEWS, "Stale commit (acked ", this->toplevel->base->current.configure_serial,
++            " of ", this->target_configure, "), keeping geometry ", current().geometry);
++        apply_pending_state();
++        return;
++    }
++
+     auto toplevel_size =
+         expand_dimensions_by_margins(wf::dimensionsf_t{get_current_wlr_toplevel_size()}, _current.margins);
+     if ((toplevel_size == wf::fdimensions(current().geometry)) || !current().mapped)

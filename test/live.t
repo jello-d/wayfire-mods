@@ -110,6 +110,20 @@
 #                   log line names it: its pid, its process name and the
 #                   reason (stock says only "Error sending json to client!",
 #                   which left a dropped event stream unexplained for weeks)
+#   stale-timeout   a window that stops answering configures (test/live-
+#                   lagger.c, as a Chromium window on a hidden workspace)
+#                   is resized over IPC: wayfire's transaction times out and
+#                   the view reads the new size while the client keeps its
+#                   old one. The premise for the next two (both builds)
+#   stale-commit    the window then commits a frame at its OLD size, acking
+#                   nothing: the view keeps the size it was given (stock
+#                   reads it as the client resizing itself and adopts the
+#                   old size)
+#   stale-catchup   once the window acks the newest configure it draws at
+#                   the size it was given (stock sent it a configure for the
+#                   old size, which it obeys)
+#   stale-own       with nothing left to ack, a window that resizes ITSELF
+#                   is still followed: the patch refuses only stale frames
 #   idle-audit      who holds idle off: nothing listed when nothing holds; a
 #                   window's inhibitor named by the client's pid, its view
 #                   and visibility, still listed (not visible) once
@@ -343,6 +357,20 @@ build_inhibit() {
     || fail "could not build the idle-inhibit test client"
 }
 
+# build_lagger: test/live-lagger.c, against xdg-shell (stable)
+build_lagger() {
+  _x=$(pkg-config --variable=pkgdatadir wayland-protocols)
+  _x=$_x/stable/xdg-shell/xdg-shell.xml
+  [ -f "$_x" ] || skip "needs $_x"
+  [ -f "$T/xdg-shell-protocol.c" ] || {
+    wayland-scanner client-header "$_x" "$T/xdg-shell-client-protocol.h"
+    wayland-scanner private-code "$_x" "$T/xdg-shell-protocol.c"; }
+  # shellcheck disable=SC2046  # pkg-config output is a word list
+  cc -o "$T/lagger" "$HERE/test/live-lagger.c" "$T/xdg-shell-protocol.c" \
+    -I"$T" $(pkg-config --cflags --libs wayland-client) \
+    || fail "could not build the lagging-window test client"
+}
+
 # build_failtest: test/live-failtest.c as a preload, against the wlroots
 # headers of the prefix under test (it reads struct wlr_output's name)
 build_failtest() {
@@ -373,6 +401,7 @@ write_fixtures() {
   build_pwconsume
   build_activate
   build_inhibit
+  build_lagger
   build_failtest
   printf '[csd]\npreferred=server\n' > "$T/foot.ini"
   python3 -I -c 'import sys; sys.stdout.buffer.write(
@@ -1394,6 +1423,59 @@ session_unplug() {
   sleep 0.5; kill -KILL "$_np" "$_bp" 2>/dev/null || :
 }
 
+# Session 8b: xdg-stale-commit. live-lagger maps 400x300, stops answering
+# configures, and is resized to 600x400 over IPC; then it commits a frame at
+# its old size (acking nothing), catches up, and finally resizes itself.
+# Commands go down a fifo held open on fd 7; each reply is waited for.
+lag_do() {   # <command> <reply word>: send, print the reply line
+  printf '%s\n' "$1" >&7
+  _i=0
+  until grep -q "^$2 " "$S/lagger.log" 2>/dev/null || [ "$_i" -ge 50 ]; do
+    _i=$((_i + 1)); sleep 0.1
+  done
+  grep -m1 "^$2 " "$S/lagger.log" | cut -d' ' -f2
+}
+lag_view() {   # the lagger's view size, WxH
+  ipc window-rules/list-views | jpy "'%dx%d' % next((v['geometry']['width'],
+    v['geometry']['height']) for v in d if v.get('app-id') == 'wfm-lagger')"
+}
+session_stale() {
+  printf '%s\n' '[core]' 'plugins = ipc ipc-rules' 'xwayland = false' '' \
+    '[output:HEADLESS-1]' 'mode = 1280x720@60000' > "$T/stale.ini"
+  start_wayfire "$T/s8b" "$T/stale.ini" 1
+  mkfifo "$S/lag.in"
+  exec 7<> "$S/lag.in"
+  # Not through client(): an async command's stdin is /dev/null unless the
+  # redirect is on the command itself.
+  WAYLAND_DISPLAY=$WLD XDG_RUNTIME_DIR=$RUN "$T/lagger" wfm-lagger \
+    < "$S/lag.in" > "$S/lagger.log" 2>&1 &
+  ACT_PIDS="$ACT_PIDS $!"
+  _v=$(wait_view "v.get('app-id') == 'wfm-lagger'") \
+    || { exec 7>&-; died stale-timeout; _live_stop; return; }
+  _id=$(printf '%s' "$_v" | jpy "d['id']")
+  _cl=$(lag_do lag lagging)
+  ipc window-rules/configure-view "{\"id\": $_id, \"geometry\":
+    {\"x\": 0, \"y\": 0, \"width\": 600, \"height\": 400}}" > /dev/null
+  sleep 0.5
+  _vw=$(lag_view)
+  [ "$_vw" = 600x400 ] && [ "$_cl" = 400x300 ]
+  check stale-timeout $? "view $_vw, client $_cl (want 600x400, 400x300)"
+  _cl=$(lag_do frame framed); sleep 0.3; _vw=$(lag_view)
+  [ "$_vw" = 600x400 ] && [ "$_cl" = 400x300 ]
+  check stale-commit $? "after a ${_cl} frame the view is $_vw (want
+    600x400)"
+  _cl=$(lag_do catchup caught-up); sleep 0.3; _vw=$(lag_view)
+  [ "$_vw" = 600x400 ] && [ "$_cl" = 600x400 ]
+  check stale-catchup $? "caught up, client $_cl, view $_vw (want both
+    600x400)"
+  _cl=$(lag_do grow grown); sleep 0.3; _vw=$(lag_view)
+  [ "$_vw" = "$_cl" ] && [ "$_cl" != 600x400 ]
+  check stale-own $? "client grew itself to $_cl, view $_vw (want equal)"
+  exec 7>&-
+  alive || died stale-own
+  _live_stop
+}
+
 # Session 8: ipc-name-dropped-client. A client renames itself (prctl) so its
 # name is unmistakable, sends requests and never reads a reply, until its
 # socket buffer is full and wayfire drops it. The log line must carry ITS
@@ -2130,6 +2212,7 @@ session_warp
 session_backoff
 session_unplug
 session_ipcname
+session_stale
 session_idleaudit
 session_awake
 session_annograd

@@ -23,7 +23,7 @@ rather than by rebasing a divergent tree.
   Wayfire bump rebuilds them all.
 - `patches/`: patches for Wayfire (ipc-guard, startup-image, scale-clamp,
   security-context-allowlist, output-commit-backoff,
-  ipc-name-dropped-client), filters
+  ipc-name-dropped-client, xdg-stale-commit), filters
   (frame-margins), pixdecor
   (titlebar-padding), and xdg-desktop-portal-wlr (window-only,
   window-restore, chooser-app-id, and two upstream fixes). Only that
