@@ -164,18 +164,53 @@ class wall_node_t : public wf::scene::node_t
             og.width, og.height};
     }
 
+    // Where source rect `a` lands inside `b` KEEPING ITS ASPECT: one scale
+    // for both axes, centred, the rest of `b` left as letterbox (the
+    // background). Scaling the axes apart, as this did, stretched every
+    // workspace whenever the grid was not square in cells (3x4 on the laptop
+    // squeezed width by a third and height by a quarter); expo letterboxes.
+    // At t=0 the source is one cell, which has the union's own aspect, so
+    // the open animation still starts from the live desktop exactly.
+    static wf::geometry_t fit(wf::geometry_t a, wf::geometry_t b)
+    {
+        if ((a.width <= 0) || (a.height <= 0))
+        {
+            return b;
+        }
+
+        double s = std::min(b.width / a.width, b.height / a.height);
+        double w = a.width * s, h = a.height * s;
+        return {b.x + (b.width - w) / 2, b.y + (b.height - h) / 2, w, h};
+    }
+
+    // The whole grid's on-screen rect, once the open animation is done.
+    wf::geometry_t grid_screen() const
+    {
+        return fit(wall_rect(), u);
+    }
+
     // Map a wall-coord box to its on-screen (layout-coord) rect: the same
-    // wall->union scaling render() applies, so damage matches what is drawn.
+    // wall->screen mapping render() applies, so damage matches what is drawn.
     wf::geometry_t screen_rect(wf::geometry_t b) const
     {
         auto a = wall_rect();
-        double sx = (double)u.width / a.width;
-        double sy = (double)u.height / a.height;
-        int x0 = (int)std::floor(b.x * sx);
-        int y0 = (int)std::floor(b.y * sy);
-        int x1 = (int)std::ceil((b.x + b.width) * sx);
-        int y1 = (int)std::ceil((b.y + b.height) * sy);
-        return {u.x + x0, u.y + y0, x1 - x0, y1 - y0};
+        auto f = grid_screen();
+        double s = f.width / a.width;
+        double x0 = std::floor(f.x + b.x * s);
+        double y0 = std::floor(f.y + b.y * s);
+        double x1 = std::ceil(f.x + (b.x + b.width) * s);
+        double y1 = std::ceil(f.y + (b.y + b.height) * s);
+        return {x0, y0, x1 - x0, y1 - y0};
+    }
+
+    // A layout point to wall coordinates: render()'s mapping inverted. A
+    // point in the letterbox lands outside the grid.
+    wf::pointf_t to_wall(wf::pointf_t p) const
+    {
+        auto a = wall_rect();
+        auto f = grid_screen();
+        return {(p.x - f.x) * a.width / f.width,
+            (p.y - f.y) * a.height / f.height};
     }
 
     // The grabbed view's rectangle in wall coordinates for an ARBITRARY cell:
@@ -238,9 +273,8 @@ class wall_node_t : public wf::scene::node_t
             return {};
         }
 
-        auto a = wall_rect();
-        double wx = (p.x - u.x) * (double)a.width / u.width;
-        double wy = (p.y - u.y) * (double)a.height / u.height;
+        auto w = to_wall(p);
+        double wx = w.x, wy = w.y;
         int cw = u.width + gap_size;
         int ch = u.height + gap_size;
         int i  = (int)std::floor(wx / cw);
@@ -275,9 +309,8 @@ class wall_node_t : public wf::scene::node_t
             return {};
         }
 
-        auto a = wall_rect();
-        double wx = (p.x - u.x) * (double)a.width / u.width;
-        double wy = (p.y - u.y) * (double)a.height / u.height;
+        auto w = to_wall(p);
+        double wx = w.x, wy = w.y;
         double ux = u.x + wx - cell->x * (double)(u.width + gap_size);
         double uy = u.y + wy - cell->y * (double)(u.height + gap_size);
         for (auto *o : wf::get_core().output_layout->get_outputs())
@@ -457,7 +490,7 @@ class wall_render_instance_t : public wf::scene::render_instance_t
         const double t = self->t();
         auto A = lerp_geometry(
             self->cell_rect(self->cur.x, self->cur.y), self->wall_rect(), t);
-        auto B = self->get_bounding_box();
+        auto B = self->fit(A, self->get_bounding_box());
         for (int i = 0; i < self->grid_w; i++)
         {
             for (int j = 0; j < self->grid_h; j++)

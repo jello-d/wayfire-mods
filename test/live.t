@@ -2239,6 +2239,58 @@ session_edgedesk() {
   _live_stop
 }
 
+# atlas's wall keeps each workspace's aspect: a 3x4 grid on a 16:9 output
+# is scaled by ONE factor and letterboxed, as expo does (it scaled the axes
+# apart, so every cell came out 35% too wide). Each cell has its own
+# wallpaper colour; cell (1,1)'s drawn box is measured, the side strip must
+# read the backdrop, and a click at (450,632) must land on cell (0,3):
+# the old, unfitted hit test read that point as (1,3).
+session_atlaswall() {
+  _w=$T/atlaswall; mkdir -p "$_w"; : > "$_w/map"
+  for _x in 0 1 2; do for _y in 0 1 2 3; do
+    ppm "$_w/c$_x$_y.ppm" 64 36 "$((40 + 60 * _x)) $((40 + 50 * _y)) 200"
+    echo "$_x $_y $_w/c$_x$_y.ppm" >> "$_w/map"
+  done; done
+  printf '%s\n' '[core]' \
+    'plugins = ipc ipc-rules stipc vswitch workspace-wallpaper atlas' \
+    'xwayland = false' 'vwidth = 3' 'vheight = 4' '' \
+    '[workspace-wallpaper]' "manifest = $_w/map" '' \
+    '[output:HEADLESS-1]' 'mode = 1280x720@60000' 'position = 0,0' \
+    > "$T/atlaswall.ini"
+  start_wayfire "$T/s20" "$T/atlaswall.ini" 1
+  sleep 1
+  ipc atlas/wall '{}' > /dev/null; sleep 1
+  WAYLAND_DISPLAY=$WLD XDG_RUNTIME_DIR=$RUN grim -t ppm "$S/wall.ppm"
+  _box=$(python3 -I -c 'import sys
+d = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w, h = map(int, d[1].split()); px = d[3]
+xs, ys = [], []
+for y in range(h):
+    row = px[y * w * 3:(y + 1) * w * 3]
+    for x in range(w):
+        if row[x * 3:x * 3 + 3] == bytes((100, 90, 200)):
+            xs.append(x); ys.append(y)
+if not xs:
+    print("none 0"); sys.exit()
+cw, ch = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
+ok = abs(cw / ch - w / h) <= 0.02 * w / h
+print("%dx%d %d" % (cw, ch, ok))' "$S/wall.ppm")
+  _side=$(pixel 50 300)
+  ipc stipc/move_cursor '{"x": 450, "y": 632}' > /dev/null; sleep 0.2
+  ipc stipc/feed_button '{"combo": "BTN_LEFT", "mode": "press"}' > /dev/null
+  ipc stipc/feed_button '{"combo": "BTN_LEFT", "mode": "release"}' \
+    > /dev/null
+  sleep 0.5
+  _ws=$(ipc window-rules/list-outputs \
+    | jpy "'%d,%d' % (d[0]['workspace']['x'], d[0]['workspace']['y'])")
+  [ "${_box##* }" = 1 ] && [ "$_side" = "25 25 25" ] && [ "$_ws" = "0,3" ]
+  check atlas-aspect $? "cell (1,1) drawn ${_box% *} (want 16:9 within
+    2%), side strip [$_side] (want the backdrop 25 25 25), a click on
+    cell (0,3) went to $_ws"
+  alive || died atlas-aspect
+  _live_stop
+}
+
 write_fixtures
 session_scale
 session_main
@@ -2260,5 +2312,6 @@ session_filtersout
 session_capteardown
 session_names
 session_edgedesk
+session_atlaswall
 [ "$FAILS" = 0 ] || fail "$FAILS live check(s) failed against $P"
 pass "$CHECKS checks against $P"

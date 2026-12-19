@@ -3,25 +3,24 @@
 // atlas: present N physical outputs as one logical desktop for overview and
 // window switching. See this directory's parent CLAUDE.md for the full design.
 //
-// STATUS: activation shell. It declares CAPABILITY_MANAGE_COMPOSITOR (core then
+// It declares CAPABILITY_MANAGE_COMPOSITOR (core then
 // gives mutual exclusion with expo/scale for free), binds wall/ring/ring_all,
 // activates across every output with clean rollback, grabs input on each output
 // (Escape exits: this is the escape hatch that makes the limit_region lift
 // safe), lifts limit_region behind an RAII guard, and tears all of that down on
 // deactivate, on cancel (desktop lock), and on unload.
 //
-// RING renders now: the current workspace's windows across every output are
-// collected via global-wset.hpp and laid out as a grid of scaled thumbnails
-// that spans all monitors (the lifted limit_region is what lets one grid cross
-// output boundaries). Input is grabbed: press Escape to exit; selection and
-// drag are not wired yet, so it is a modal, look-only overview. WALL (the
-// workspace-grid renderer, needs a global workspace-wall) and RING_ALL (all
-// workspaces, needs off-workspace views enabled) still only lift-and-grab, and
-// there is no open/close animation yet. Teardown stays the design's
-// highest-risk item: a lifted limit_region that never restores, with no way
-// out, wedges the session (it did once, before the grab existed: hence
-// Escape lands with the lift), so transformers are torn down by re-querying
-// LIVE views, never a stored observer_ptr a mid-overview unmap would dangle.
+// MODES, as built: WALL is the global workspace grid, interactive (click a
+// cell to go there, arrows and Enter, drag a window to another workspace),
+// letterboxed to keep each workspace's aspect. RING and RING_ALL lay the
+// current (or every) workspace's windows out as thumbnails across all
+// outputs, and are still MODAL: Escape only, no picking a window yet.
+// SWITCH and SWITCH_ALL are the cross-output alt+tab (Tab cycles, releasing
+// the modifier commits). Teardown stays the design's highest-risk item: a
+// lifted limit_region that never restores, with no way out, wedges the
+// session (it did once, before the grab existed: hence Escape lands with the
+// lift), so transformers are torn down by re-querying LIVE views, never a
+// stored observer_ptr a mid-overview unmap would dangle.
 //
 // Verified against Wayfire v0.10.1 (746bc7e).
 
