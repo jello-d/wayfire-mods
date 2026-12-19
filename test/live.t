@@ -2291,6 +2291,94 @@ print("%dx%d %d" % (cw, ch, ok))' "$S/wall.ppm")
   _live_stop
 }
 
+# A ring pick (hover, click, arrows and Enter, Escape) and ring_all's
+# crossing to the pick's workspace, on two 500x400 windows laid left and
+# right (their thumbnails centre on (325,360) and (955,360) at gap 20) and
+# a third on workspace (1,0). Starts with beta focused so a selection
+# that merely starts on the first cell cannot pass.
+ring_key() {
+  ipc stipc/feed_key "{\"key\": \"$1\", \"state\": true}" > /dev/null
+  ipc stipc/feed_key "{\"key\": \"$1\", \"state\": false}" > /dev/null
+  sleep 0.2
+}
+ring_click() {
+  ipc stipc/move_cursor "{\"x\": $1, \"y\": $2}" > /dev/null; sleep 0.2
+  ipc stipc/feed_button '{"combo": "BTN_LEFT", "mode": "press"}' > /dev/null
+  ipc stipc/feed_button '{"combo": "BTN_LEFT", "mode": "release"}' \
+    > /dev/null
+  sleep 0.6
+}
+ring_ws() {
+  ipc window-rules/list-outputs \
+    | jpy "'%d,%d' % (d[0]['workspace']['x'], d[0]['workspace']['y'])"
+}
+ring_foot() {
+  client "$1" foot -c "$T/foot.ini" -o colors.background=ffffff \
+    -T "$1" --app-id "$1" sleep 600
+  wait_view "v['app-id'] == '$1'" | jpy "d['id']"
+}
+session_atlasring() {
+  printf '%s\n' '[core]' \
+    'plugins = ipc ipc-rules stipc vswitch atlas' \
+    'xwayland = false' 'vwidth = 3' 'vheight = 1' '' \
+    '[atlas]' 'anim_duration = 100' '' \
+    '[output:HEADLESS-1]' 'mode = 1280x720@60000' 'position = 0,0' \
+    > "$T/atlasring.ini"
+  start_wayfire "$T/s21" "$T/atlasring.ini" 1
+  _a=$(ring_foot alpha); _b=$(ring_foot beta); _g=$(ring_foot gamma)
+  place "$_a" 40 100 500 400; place "$_b" 700 100 500 400
+  ipc vswitch/send-view "{\"x\": 1, \"y\": 0, \"view-id\": $_g}" > /dev/null
+  ipc window-rules/focus-view "{\"id\": $_b}" > /dev/null
+  ipc stipc/move_cursor '{"x": 640, "y": 710}' > /dev/null; sleep 0.5
+
+  ipc atlas/ring '{}' > /dev/null; sleep 0.5
+  _open="$(pixel 325 360) / $(pixel 955 360)"
+  ipc stipc/move_cursor '{"x": 325, "y": 360}' > /dev/null; sleep 0.3
+  _hover="$(pixel 325 360) / $(pixel 955 360)"
+  _title=$(WAYLAND_DISPLAY=$WLD XDG_RUNTIME_DIR=$RUN \
+    grim -g "265,515 120x40" -t ppm - | python3 -I -c 'import sys
+d = sys.stdin.buffer.read().split(b"\n", 3)[3]
+px = [d[i:i + 3] for i in range(0, len(d), 3)]
+print(sum(1 for p in px if max(p) < 120), sum(1 for p in px if min(p) > 230))')
+  ring_click 325 360
+  _f1=$(focused_app)
+  [ "$_open" = "179 179 179 / 255 255 255" ] &&
+    [ "$_hover" = "255 255 255 / 179 179 179" ] && [ "$_f1" = alpha ] &&
+    [ "${_title% *}" -gt 100 ] && [ "${_title#* }" -gt 20 ]
+  check ring-pick $? "left / right thumbnail centres open [$_open] (want
+    beta's lit, alpha's dimmed), hovered left [$_hover], a click there
+    focused $_f1 (want alpha), the title box under it had
+    ${_title% *} dark and ${_title#* } light px (want >100, >20)"
+
+  ipc atlas/ring '{}' > /dev/null; sleep 0.5
+  ring_key KEY_RIGHT; ring_key KEY_ESC; sleep 0.4
+  _esc=$(focused_app)
+  ipc atlas/ring '{}' > /dev/null; sleep 0.5
+  ring_key KEY_RIGHT; ring_key KEY_ENTER; sleep 0.4
+  _ent=$(focused_app)
+  [ "$_esc" = alpha ] && [ "$_ent" = beta ]
+  check ring-keys $? "Right then Escape left $_esc focused (want alpha),
+    Right then Enter focused $_ent (want beta)"
+
+  ipc atlas/ring_all '{}' > /dev/null; sleep 0.5
+  WAYLAND_DISPLAY=$WLD XDG_RUNTIME_DIR=$RUN grim -t ppm "$S/all.ppm"
+  _gc=$(python3 -I -c 'import sys
+d = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w, h = map(int, d[1].split()); px = d[3]
+pts = [(x, y) for y in range(0, h, 4) for x in range(w // 2, w, 4)
+       if px[(y * w + x) * 3:(y * w + x) * 3 + 3] == bytes((179,) * 3)]
+print("%d %d" % (sum(p[0] for p in pts) // len(pts),
+                 sum(p[1] for p in pts) // len(pts)) if pts else "")' \
+    "$S/all.ppm")
+  [ -n "$_gc" ] && ring_click ${_gc% *} ${_gc#* }
+  _fa=$(focused_app); _wa=$(ring_ws)
+  [ "$_fa" = gamma ] && [ "$_wa" = 1,0 ]
+  check ring-all-pick $? "a click on gamma's thumbnail (found at
+    [${_gc:-none}]) focused $_fa on workspace $_wa (want gamma, 1,0)"
+  alive || died ring-all-pick
+  _live_stop
+}
+
 write_fixtures
 session_scale
 session_main
@@ -2313,5 +2401,6 @@ session_capteardown
 session_names
 session_edgedesk
 session_atlaswall
+session_atlasring
 [ "$FAILS" = 0 ] || fail "$FAILS live check(s) failed against $P"
 pass "$CHECKS checks against $P"

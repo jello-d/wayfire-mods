@@ -21,14 +21,17 @@
             <option name="ring" type="activator">
                 <_short>Global window ring (current workspace)</_short>
                 <_long>Toggle a global ring of the windows on the current
-                workspace across all outputs.</_long>
+                workspace across all outputs. Click a window, or move to it
+                with the arrow keys and press Enter, to focus it; Escape
+                leaves focus where it was.</_long>
                 <default>&lt;super&gt; KEY_TAB</default>
             </option>
 
             <option name="ring_all" type="activator">
                 <_short>Global window ring (all workspaces)</_short>
                 <_long>Toggle a global ring of every window across all
-                workspaces and outputs.</_long>
+                workspaces and outputs. Picking a window, as in ring, also
+                moves every output to its workspace.</_long>
                 <default>&lt;super&gt; &lt;shift&gt; KEY_TAB</default>
             </option>
 

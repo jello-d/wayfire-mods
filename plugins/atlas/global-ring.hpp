@@ -21,6 +21,8 @@
 #include <memory>
 
 #include <wayfire/config/types.hpp>
+#include <wayfire/geometry.hpp>
+#include <wayfire/toplevel-view.hpp>
 
 namespace atlas
 {
@@ -29,9 +31,10 @@ class global_ring_t
   public:
     // all_workspaces: false = current workspace (ring), true = every workspace
     // (ring_all). background is the opaque backdrop; gap is the pixel gap
-    // between grid cells; anim_ms is the open/close animation duration.
+    // between grid cells; anim_ms is the open/close animation duration;
+    // inactive_brightness dims every thumbnail but the selected one.
     global_ring_t(bool all_workspaces, wf::color_t background, int gap,
-        int anim_ms);
+        int anim_ms, double inactive_brightness);
     ~global_ring_t();
 
     global_ring_t(const global_ring_t&) = delete;
@@ -53,6 +56,25 @@ class global_ring_t
     // True once animate_out has begun, so a second exit request can fall back
     // to an instant teardown instead of restarting the close.
     bool closing() const;
+
+    // PICKING. One selection, moved by the pointer (hover) and the arrow
+    // keys alike; it starts on the focused window. Every lookup resolves the
+    // window through a weak reference, so one that closed mid-overview reads
+    // as none rather than dangling.
+    //
+    // Select the thumbnail under global point p, as drawn now. Between
+    // thumbnails the selection stays where it was.
+    void hover(wf::pointf_t p);
+
+    // The window whose thumbnail is under p, or nullptr.
+    wayfire_toplevel_view view_at(wf::pointf_t p) const;
+
+    // Move the selection one grid cell (clamped to the grid; down from a
+    // full row onto a short last row lands on its last thumbnail).
+    void move_selection(int dx, int dy);
+
+    // The selected window, or nullptr.
+    wayfire_toplevel_view selected_view() const;
 
   private:
     class impl;

@@ -14,7 +14,9 @@
 // cell to go there, arrows and Enter, drag a window to another workspace),
 // letterboxed to keep each workspace's aspect. RING and RING_ALL lay the
 // current (or every) workspace's windows out as thumbnails across all
-// outputs, and are still MODAL: Escape only, no picking a window yet.
+// outputs, titled, one selected (the pointer and the arrow keys move it);
+// a click or Enter focuses that window, crossing to its workspace from
+// ring_all, and Escape leaves focus alone.
 // SWITCH and SWITCH_ALL are the cross-output alt+tab (Tab cycles, releasing
 // the modifier commits). Teardown stays the design's highest-risk item: a
 // lifted limit_region that never restores, with no way out, wedges the
@@ -256,7 +258,14 @@ class atlas_t : public wf::plugin_interface_t,
             return;
         }
 
-        // Arrow keys move the selection, Enter jumps there. Wall only.
+        if (ring && ((current == atlas_mode_t::ring) ||
+            (current == atlas_mode_t::ring_all)))
+        {
+            handle_ring_key(ev.keycode);
+            return;
+        }
+
+        // Arrow keys move the selection, Enter jumps there.
         if ((current != atlas_mode_t::wall) || !wall)
         {
             return;
@@ -281,11 +290,25 @@ class atlas_t : public wf::plugin_interface_t,
         }
     }
 
-    // Wall is interactive: left-click a cell to switch to that workspace and
-    // exit; press-drag-release a window to move it to another workspace and
-    // stay open. Ring/ring_all remain modal (Escape only).
+    // Wall: left-click a cell to switch to that workspace and exit;
+    // press-drag-release a window to move it to another workspace and stay
+    // open. Ring/ring_all: a left click on a thumbnail picks its window.
     void handle_pointer_button(const wlr_pointer_button_event& ev) override
     {
+        if (active && ring && (ev.button == BTN_LEFT) &&
+            (ev.state == WL_POINTER_BUTTON_STATE_RELEASED) &&
+            ((current == atlas_mode_t::ring) ||
+                (current == atlas_mode_t::ring_all)))
+        {
+            auto gc = wf::get_core().get_cursor_position();
+            if (auto v = ring->view_at(gc))
+            {
+                commit_ring(v);
+            }
+
+            return;
+        }
+
         if (!active || (current != atlas_mode_t::wall) || !wall)
         {
             return;
@@ -332,6 +355,12 @@ class atlas_t : public wf::plugin_interface_t,
 
     void handle_pointer_motion(wf::pointf_t, uint32_t) override
     {
+        if (active && ring && !ring->closing())
+        {
+            ring->hover(wf::get_core().get_cursor_position());
+            return;
+        }
+
         if (!active || (current != atlas_mode_t::wall) || !wall_btn_down)
         {
             return;
@@ -495,7 +524,8 @@ class atlas_t : public wf::plugin_interface_t,
             // the current workspace only; ring_all is every workspace.
             ring = std::make_unique<atlas::global_ring_t>(
                 mode == atlas_mode_t::ring_all, (wf::color_t)background,
-                (int)gap_size, (int)anim_duration);
+                (int)gap_size, (int)anim_duration,
+                (double)inactive_brightness);
             if (!ring->start())
             {
                 ring.reset();
@@ -605,6 +635,75 @@ class atlas_t : public wf::plugin_interface_t,
         {
             commit_switch();
         }
+    }
+
+    void handle_ring_key(uint32_t key)
+    {
+        if (ring->closing())
+        {
+            return;
+        }
+
+        switch (key)
+        {
+          case KEY_LEFT:  ring->move_selection(-1, 0); break;
+          case KEY_RIGHT: ring->move_selection(1, 0);  break;
+          case KEY_UP:    ring->move_selection(0, -1); break;
+          case KEY_DOWN:  ring->move_selection(0, 1);  break;
+
+          case KEY_ENTER:
+          case KEY_KPENTER:
+            if (auto v = ring->selected_view())
+            {
+                commit_ring(v);
+            }
+
+            break;
+
+          default:
+            break;
+        }
+    }
+
+    // Pick a ring window. ring (this workspace) slides the thumbnails home
+    // and focuses the pick once they land; ring_all first moves every output
+    // to the pick's workspace, which leaves the slide-home positions stale,
+    // so it tears down at once. The pick is held weakly across the close.
+    void commit_ring(wayfire_toplevel_view v)
+    {
+        if (ring->closing())
+        {
+            return;
+        }
+
+        LOGI("ATLAS ring: picked ", v->get_app_id(), " \"", v->get_title(),
+            "\"");
+        if (current == atlas_mode_t::ring_all)
+        {
+            deactivate();
+            if (v->is_mapped() && v->get_output() && v->get_output()->wset())
+            {
+                switch_workspace_all(
+                    v->get_output()->wset()->get_view_main_workspace(v));
+                atlas::focus(v);
+            }
+
+            return;
+        }
+
+        std::weak_ptr<wf::view_interface_t> pick = v->weak_from_this();
+        ring->animate_out([this, pick] ()
+        {
+            close_idle.run_once([this, pick] ()
+            {
+                deactivate();
+                auto view = wf::toplevel_cast(pick.lock());
+                if (view && view->is_mapped())
+                {
+                    atlas::focus(view);
+                }
+            });
+        });
     }
 
     void commit_switch()

@@ -37,6 +37,7 @@
 #include <wayfire/toplevel-view.hpp>
 #include <wayfire/workspace-set.hpp>
 #include <wayfire/plugins/common/util.hpp>
+#include <wayfire/plugins/common/cairo-util.hpp>
 
 // Image loading for the ring's wallpaper backdrop. This TU is the single place
 // in atlas.so that pulls in the stb implementation; STATIC keeps its symbols
@@ -378,21 +379,34 @@ std::optional<wallpaper_t> load_current_wallpaper(wf::geometry_t span)
 // output-local space: the buffer size and the render source.
 struct slot_t
 {
-    wayfire_toplevel_view view;
+    // The window, through a weak reference: one that closes mid-overview
+    // reads as gone instead of dangling (its last frame stays drawn).
+    std::weak_ptr<wf::view_interface_t> ref;
     wf::output_t *output;
     wf::geometry_t src;    // window content bbox, output-local (render source)
     wf::geometry_t start;  // real on-screen rect, global (animation start)
     wf::geometry_t box;    // grid cell, global (animation end)
     wf::auxilliary_buffer_t buffer;
     bool need_render = true;
+    size_t cell = 0;            // grid cell index, row-major
+    wf::cairo_text_t title;     // the window's title, drawn on its thumbnail
+    float title_scale = 1;      // the scale the title was rendered at
+
+    wayfire_toplevel_view view() const
+    {
+        return wf::toplevel_cast(ref.lock());
+    }
 };
 
 class ring_node_t : public wf::scene::node_t
 {
   public:
     wf::color_t background;
+    double inactive_brightness = 1.0;
     wf::geometry_t u{0, 0, 0, 0};
     std::vector<slot_t> slots;
+    int cols = 1;     // grid columns, for arrow-key moves
+    int sel  = -1;    // selected slot index, -1 = none
 
     // The current workspace's wallpaper, drawn behind the thumbnails so the
     // overview reads as a reshuffle on the real desktop, not a switch to black.
@@ -423,6 +437,42 @@ class ring_node_t : public wf::scene::node_t
     double t() const
     {
         return driver ? driver->progress() : 1.0;
+    }
+
+    // A slot as drawn at the current animation progress.
+    wf::geometry_t drawn(const slot_t& sl) const
+    {
+        return lerp_geometry(sl.start, sl.box, t());
+    }
+
+    // The topmost slot under p, as drawn now; -1 if none.
+    int slot_at(wf::pointf_t p) const
+    {
+        for (int k = (int)slots.size() - 1; k >= 0; k--)
+        {
+            auto r = drawn(slots[k]);
+            if ((p.x >= r.x) && (p.x < r.x + r.width) && (p.y >= r.y) &&
+                (p.y < r.y + r.height))
+            {
+                return k;
+            }
+        }
+
+        return -1;
+    }
+
+    void select(int k)
+    {
+        if (k == sel)
+        {
+            return;
+        }
+
+        sel = k;
+        for (auto *wo : wf::get_core().output_layout->get_outputs())
+        {
+            wo->render->damage_whole();
+        }
     }
 
     // Spans the whole logical desktop, so the overlay suppresses the normal
@@ -462,13 +512,14 @@ class ring_render_instance_t : public wf::scene::render_instance_t
         // output's pass renders them).
         for (auto& sl : self->slots)
         {
-            if (!sl.need_render || !sl.view || !sl.view->is_mapped())
+            auto view = sl.view();
+            if (!sl.need_render || !view || !view->is_mapped())
             {
                 continue;
             }
 
             std::vector<wf::scene::render_instance_uptr> insts;
-            sl.view->get_transformed_node()->gen_render_instances(
+            view->get_transformed_node()->gen_render_instances(
                 insts, [] (auto) {});
 
             wf::render_target_t aux{sl.buffer};
@@ -525,19 +576,68 @@ class ring_render_instance_t : public wf::scene::render_instance_t
             });
         }
 
+        // A thumbnail keeps its last frame if its window closed: the slot
+        // stays where it was rather than reshuffling the grid under the
+        // pointer. Picking it then finds no window and does nothing.
         const double t = self->t();
-        for (auto& sl : self->slots)
+        for (size_t k = 0; k < self->slots.size(); k++)
         {
-            if (!sl.view)
-            {
-                continue;
-            }
-
+            auto& sl = self->slots[k];
             auto tex = wf::texture_t::from_aux(sl.buffer);
             tex->set_filter_mode(WLR_SCALE_FILTER_BILINEAR);
-            const auto cur = lerp_geometry(sl.start, sl.box, t);
+            const auto cur = self->drawn(sl);
             data.pass->add_texture(tex, data.target, cur, data.damage);
+            decorate(data, sl, cur, (int)k == self->sel, t);
         }
+    }
+
+    // The selection cue and the title, both faded in with the layout (t), so
+    // the open animation starts from the plain desktop. Unselected
+    // thumbnails get a black wash to inactive_brightness, the selected one
+    // a thin white frame; add_rect takes premultiplied colour.
+    void decorate(const wf::scene::render_instruction_t& data,
+        slot_t& sl, wf::geometry_t cur, bool selected, double t)
+    {
+        const float a = (float)t;
+        if (!selected && (self->inactive_brightness < 1.0))
+        {
+            float d = (float)(1.0 - self->inactive_brightness) * a;
+            data.pass->add_rect({0, 0, 0, d}, data.target, cur, data.damage);
+        }
+
+        if (selected)
+        {
+            const int b = 3;
+            const float w = 0.9f * a;
+            const wf::color_t c{w, w, w, w};
+            const wf::geometry_t edges[] = {
+                {cur.x - b, cur.y - b, cur.width + 2 * b, b},
+                {cur.x - b, cur.y + cur.height, cur.width + 2 * b, b},
+                {cur.x - b, cur.y, b, cur.height},
+                {cur.x + cur.width, cur.y, b, cur.height}};
+            for (const auto& e : edges)
+            {
+                data.pass->add_rect(c, data.target, e, data.damage);
+            }
+        }
+
+        auto tex = sl.title.get_texture();
+        auto px  = sl.title.get_size();
+        if (!tex || (px.width <= 0) || (px.height <= 0))
+        {
+            return;
+        }
+
+        const int w = (int)std::lround(px.width / sl.title_scale);
+        const int h = (int)std::lround(px.height / sl.title_scale);
+        if ((w > cur.width) || (h + 8 > cur.height))
+        {
+            return;   // mid-animation the thumbnail can be smaller
+        }
+
+        wf::geometry_t g{cur.x + (cur.width - w) / 2,
+            cur.y + cur.height - h - 8, w, h};
+        data.pass->add_texture(tex, data.target, g, data.damage, a);
     }
 };
 
@@ -559,11 +659,13 @@ class global_ring_t::impl
     bool all_ws;
     wf::color_t background;
     int gap;
+    double inactive_brightness;
     anim_driver_t driver;
     std::shared_ptr<ring_node_t> node;
 
-    impl(bool all, wf::color_t bg, int g, int ms) :
-        all_ws(all), background(bg), gap(std::max(0, g)), driver(ms)
+    impl(bool all, wf::color_t bg, int g, int ms, double ib) :
+        all_ws(all), background(bg), gap(std::max(0, g)),
+        inactive_brightness(std::clamp(ib, 0.0, 1.0)), driver(ms)
     {}
 
     ~impl()
@@ -581,6 +683,8 @@ class global_ring_t::impl
 
         node = std::make_shared<ring_node_t>(background);
         node->driver = &driver;
+        node->inactive_brightness = inactive_brightness;
+        node->cols = (int)std::ceil(std::sqrt((double)views.size()));
         auto cells = grid_cells(views.size(), outputs_union(), gap);
 
         // Build every slot's real start rect first; the cell each lands in is
@@ -591,7 +695,7 @@ class global_ring_t::impl
         {
             auto& pv = views[k];
             slot_t sl;
-            sl.view   = pv.view;
+            sl.ref    = pv.view->weak_from_this();
             sl.output = pv.view->get_output();
             sl.src    = pv.view->get_transformed_node()->get_bounding_box();
             sl.start  = sl.output ? to_global(sl.output, sl.src) : sl.src;
@@ -618,13 +722,26 @@ class global_ring_t::impl
         }
 
         auto assign = min_movement_assignment(view_c, cell_c);
+        auto focused = wf::toplevel_cast(
+            wf::get_core().seat->get_active_view());
+        const float ts = title_scale();
         for (size_t k = 0; k < s.size(); k++)
         {
-            s[k].box = fit_in(s[k].src.width, s[k].src.height,
+            s[k].cell = assign[k];
+            s[k].box  = fit_in(s[k].src.width, s[k].src.height,
                 cells[assign[k]]);
+            render_title(s[k], views[k].view, ts);
+            if (views[k].view == focused)
+            {
+                node->sel = (int)k;
+            }
         }
 
         node->slots = std::move(s);
+        if (node->sel < 0)
+        {
+            node->sel = slot_in_cell(0);
+        }
 
         // Load the current workspace's wallpaper for the backdrop (drawn behind
         // the thumbnails in render()). Absent wallpaper just leaves the floor.
@@ -637,6 +754,81 @@ class global_ring_t::impl
         wf::scene::add_front(wf::get_core().scene(), node);
         driver.open();   // t 0 -> 1: real positions -> grid
         return true;
+    }
+
+    // Titles are rendered once, at the largest output scale, so they stay
+    // crisp on the densest output (the overlay spans them all).
+    static float title_scale()
+    {
+        float sc = 1;
+        for (auto *wo : wf::get_core().output_layout->get_outputs())
+        {
+            sc = std::max(sc, (float)wo->handle->scale);
+        }
+
+        return sc;
+    }
+
+    static void render_title(slot_t& sl, wayfire_toplevel_view v, float sc)
+    {
+        std::string text = v->get_title();
+        if (text.empty())
+        {
+            text = v->get_app_id();
+        }
+
+        const int maxw = (int)sl.box.width - 16;
+        if (text.empty() || (maxw < 24))
+        {
+            return;
+        }
+
+        wf::cairo_text_t::params par(14, wf::color_t{0, 0, 0, 0.65},
+            wf::color_t{1, 1, 1, 1}, sc, {maxw, 0});
+        par.exact_size = true;   // the texture IS the label, not a 400x100
+        sl.title.render_text(text, par);
+        sl.title_scale = sc;
+    }
+
+    int slot_in_cell(size_t cell) const
+    {
+        for (size_t k = 0; k < node->slots.size(); k++)
+        {
+            if (node->slots[k].cell == cell)
+            {
+                return (int)k;
+            }
+        }
+
+        return -1;
+    }
+
+    void move_selection(int dx, int dy)
+    {
+        if (!node || node->slots.empty())
+        {
+            return;
+        }
+
+        const int n    = (int)node->slots.size();
+        const int cols = std::max(1, node->cols);
+        const int rows = (n + cols - 1) / cols;
+        int c = (node->sel >= 0) ? (int)node->slots[node->sel].cell : 0;
+        int r = c / cols;
+        int x = std::clamp(c % cols + dx, 0, cols - 1);
+        int y = std::clamp(r + dy, 0, rows - 1);
+        int to = y * cols + x;
+        if (to >= n)
+        {
+            if (dy <= 0)
+            {
+                return;   // right off a short last row: stay
+            }
+
+            to = n - 1;
+        }
+
+        node->select(slot_in_cell((size_t)to));
     }
 
     void animate_out(std::function<void()> cb)
@@ -666,8 +858,9 @@ class global_ring_t::impl
 };
 
 global_ring_t::global_ring_t(bool all_workspaces, wf::color_t background,
-    int gap, int anim_ms) :
-    priv(std::make_unique<impl>(all_workspaces, background, gap, anim_ms))
+    int gap, int anim_ms, double inactive_brightness) :
+    priv(std::make_unique<impl>(all_workspaces, background, gap, anim_ms,
+        inactive_brightness))
 {}
 
 global_ring_t::~global_ring_t() = default;
@@ -685,5 +878,44 @@ void global_ring_t::animate_out(std::function<void()> on_done)
 bool global_ring_t::closing() const
 {
     return priv->driver.closing();
+}
+
+void global_ring_t::hover(wf::pointf_t p)
+{
+    if (priv->node)
+    {
+        int k = priv->node->slot_at(p);
+        if (k >= 0)
+        {
+            priv->node->select(k);
+        }
+    }
+}
+
+wayfire_toplevel_view global_ring_t::view_at(wf::pointf_t p) const
+{
+    if (!priv->node)
+    {
+        return nullptr;
+    }
+
+    int k = priv->node->slot_at(p);
+    return (k >= 0) ? priv->node->slots[k].view() : nullptr;
+}
+
+void global_ring_t::move_selection(int dx, int dy)
+{
+    priv->move_selection(dx, dy);
+}
+
+wayfire_toplevel_view global_ring_t::selected_view() const
+{
+    auto& n = priv->node;
+    if (!n || (n->sel < 0) || (n->sel >= (int)n->slots.size()))
+    {
+        return nullptr;
+    }
+
+    return n->slots[n->sel].view();
 }
 } // namespace atlas
