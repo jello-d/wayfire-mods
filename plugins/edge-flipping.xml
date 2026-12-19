@@ -24,7 +24,10 @@
                 <_short>Approach zone (pixels)</_short>
                 <_long>Outer zone for velocity detection. Cursor must
                 traverse from outside this zone to the edge zone within
-                max_approach_ms to trigger a flip. Set equal to edge_px to
+                max_approach_ms to trigger a flip, starting at least half
+                the zone away from the edge. The zone and its clock belong
+                to the desk: moving from one output to the next inside it
+                neither restarts nor re-arms it. Set equal to edge_px to
                 disable velocity detection.</_long>
                 <default>30</default>
                 <min>0</min>

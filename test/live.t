@@ -2202,6 +2202,43 @@ session_names() {
   _live_stop
 }
 
+# edge-flipping's approach is the DESK's: sliding along a top edge onto
+# the next panel, arriving sideways on a lower panel's top rows, or moving
+# panel inside a band that lingering disarmed is no approach and must not
+# flip; a flick still flips, exactly once. Production
+# thresholds; HEADLESS-1 and 2 share a flush top edge, HEADLESS-3 sits 300
+# lower (a jagged edge). 9x9 from the middle, so a double flip reads -2.
+session_edgedesk() {
+  printf '%s\n' '[core]' \
+    'plugins = ipc ipc-rules stipc vswitch wsync edge-flipping' \
+    'xwayland = false' 'vwidth = 9' 'vheight = 9' '' \
+    '[edge-flipping]' 'edge_px = 2' 'approach_zone_px = 200' \
+    'max_approach_ms = 15' 'check_interval_ms = 6' \
+    'enable_pointer_flip = true' 'wrap = true' '' \
+    '[output:HEADLESS-1]' 'mode = 1280x720@60000' 'position = 0,0' '' \
+    '[output:HEADLESS-2]' 'mode = 1280x720@60000' 'position = 1280,0' '' \
+    '[output:HEADLESS-3]' 'mode = 1280x720@60000' 'position = 2560,300' \
+    > "$T/edgedesk.ini"
+  start_wayfire "$T/s19" "$T/edgedesk.ini" 3
+  for _o in $(jpy "' '.join(str(o['id']) for o in d)" < "$S/outputs.json")
+  do
+    ipc vswitch/set-workspace \
+      "{\"x\": 4, \"y\": 4, \"output-id\": $_o}" > /dev/null 2>&1
+  done
+  _ep() { python3 -I "$HERE/test/live-edgepath" "$SOCK" "$@"; }
+  _flush=$(_ep slide 1 1200 1400); _jag=$(_ep slide 301 2500 2700)
+  _band=$(_ep band 150 1200 1300)
+  _f1=$(_ep flick 640); _f2=$(_ep flick 1900)
+  _got="flush $_flush jagged $_jag band $_band"
+  _got="$_got flick-1 $_f1 flick-2 $_f2"
+  [ "$_got" = "flush 0,0 jagged 0,0 band 0,0 flick-1 0,-1 flick-2 0,-1" ]
+  check edge-desk $? "$_got (want 0,0 0,0 0,0 0,-1 0,-1: the slides
+    flip nothing, each flick flips once); refusals: $(grep -c \
+    'EDGEFLIP: refused' "$S/wf.log" || :)"
+  alive || died edge-desk
+  _live_stop
+}
+
 write_fixtures
 session_scale
 session_main
@@ -2222,5 +2259,6 @@ session_wallfirst
 session_filtersout
 session_capteardown
 session_names
+session_edgedesk
 [ "$FAILS" = 0 ] || fail "$FAILS live check(s) failed against $P"
 pass "$CHECKS checks against $P"

@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""live-edgepath: drive the pointer along one path, for live.t's edge flips.
+
+Usage: live-edgepath <socket> slide <y> <x0> <x1>
+       live-edgepath <socket> band <y> <x0> <x1>
+       live-edgepath <socket> flick <x>
+
+slide: reach (x0, y) slowly (every sample 100 ms apart, so an approach band
+there disarms by lingering, as a hand resting on a bar does), then move to
+x1 along row y in 10 px steps 7 ms apart, as a hand sliding along it does.
+band: a slide, then at x1 straight up to the top edge in one 4 ms sample
+and push there: the band was disarmed by lingering before the slide, and
+moving panel within it must not re-arm it (with a clock per panel, it did).
+flick: from (x, 600), up to the top edge in three samples 4-7 ms apart, then
+keep pushing there six times: a deliberate flip, and the pushes after it are
+what a second (double) flip would come from.
+
+Prints the first output's workspace delta as `dx,dy` (`0,-1` is one flip
+up; a double flip reads `0,-2`, so start mid-grid on a grid that cannot
+wrap it back). wsync moves the rest with it. All
+coordinates are layout coordinates; stipc/move_cursor moves RELATIVELY, as a
+mouse does. Exits 3 if the compositor closes the connection. stdlib only.
+"""
+import json
+import socket
+import struct
+import sys
+import time
+
+
+def main():
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(30)
+    sock.connect(sys.argv[1])
+
+    def call(method, data):
+        body = json.dumps({"method": method, "data": data}).encode()
+        sock.sendall(struct.pack("=I", len(body)) + body)
+        head = sock.recv(4, socket.MSG_WAITALL)
+        if len(head) < 4:
+            sys.exit(3)
+        n = struct.unpack("=I", head)[0]
+        return json.loads(sock.recv(n, socket.MSG_WAITALL))
+
+    def to(x, y, gap):
+        call("stipc/move_cursor", {"x": x, "y": y})
+        time.sleep(gap)
+
+    def workspaces():
+        return [(o["workspace"]["x"], o["workspace"]["y"])
+                for o in call("window-rules/list-outputs", {})]
+
+    kind = sys.argv[2]
+    if kind in ("slide", "band"):
+        y, x0, x1 = (int(v) for v in sys.argv[3:6])
+        to(x0, 600 if y < 300 else y + 300, 0.2)
+        to(x0, y + 150, 0.1)
+        to(x0, y, 0.1)
+        before = workspaces()
+        step = 10 if x1 > x0 else -10
+        for x in range(x0 + step, x1, step):
+            to(x, y, 0.007)
+        if kind == "band":
+            to(x1, 1, 0.004)
+            for _ in range(4):
+                to(x1, 0, 0.004)
+    else:
+        x = int(sys.argv[3])
+        to(x, 600, 0.2)
+        before = workspaces()
+        to(x, 300, 0.004)
+        to(x, 120, 0.004)
+        to(x, 1, 0.007)
+        for _ in range(6):
+            to(x, 0, 0.007)
+    time.sleep(0.3)
+    after = workspaces()
+    print("%d,%d" % (after[0][0] - before[0][0], after[0][1] - before[0][1]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -18,6 +18,18 @@
 // open part would make both act; test/live.t's edge-warp-off check fails if
 // this plugin ever does.
 //
+// THE APPROACH IS THE DESK'S, NOT A PANEL'S. One state per direction
+// (left, right, top, bottom) is shared by every output's instance, and only
+// the instance under the pointer updates it, so moving from one panel's top
+// band into the next panel's top band keeps the same clock and the same
+// armed or disarmed state. When each panel kept its own, crossing onto the
+// next restarted the clock and the pointer, already at the edge, fired one
+// check later: a slide along a docked desk's top row flipped (2026-12-19).
+// And an approach must START DEEP: the pointer has to come from at least
+// half the band away from the edge line (its previous sample, in layout
+// coordinates), so arriving sideways at a jagged edge, already on its last
+// rows, never arms.
+//
 // Flips affect only THIS output. Crossing an exterior edge flips the firing
 // output's own workspace set; cross-output coordination (moving the other
 // panels in lockstep) is owned by the separate wsync plugin, which mirrors any
@@ -55,6 +67,52 @@ extern "C" {
 using steady_clock_t = std::chrono::steady_clock;
 
 static const char *b2s(bool v) { return v ? "1" : "0"; }
+
+// Per-edge approach state. Each edge is tracked independently so a disarm on
+// one side never blocks the opposite side.
+//
+// A flip requires a fresh approach: the cursor must fully leave the approach
+// zone (resetting state) then re-enter and reach the edge within
+// max_approach_ms. Lingering disarms. Firing disarms. The only way to re-arm
+// is to leave the approach zone entirely.
+struct approach_state_t {
+  // in_zone: was the cursor in this approach zone on the previous event?
+  // Snapshotted before update_approach_state runs so the entry event can
+  // never fire: entry_time is just being set and no traversal time has
+  // been measured yet.
+  bool in_zone = false;
+  bool disarmed = false;
+  steady_clock_t::time_point entry_time{};
+  // How far from the edge line the approach started, and why it is
+  // disarmed (for the one line a rejected push logs).
+  int entry_depth = 0;
+  const char *why = "";
+  bool reported = false;
+
+  void reset() {
+    in_zone = false;
+    disarmed = false;
+    entry_time = {};
+    entry_depth = 0;
+    why = "";
+    reported = false;
+  }
+
+  void disarm(const char *reason) {
+    if (!disarmed) why = reason;
+    disarmed = true;
+  }
+};
+
+// Shared by every output's instance (see the header): the approach is the
+// desk's. Only the instance whose output holds the pointer touches it.
+struct desk_state_t {
+  approach_state_t left, right, top, bottom;
+  steady_clock_t::time_point last_check{};
+  bool have_prev = false;
+  wf::point_t prev{0, 0};  // the last sample judged, layout coordinates
+};
+static desk_state_t g_desk;
 
 class edge_flipping_t : public wf::per_output_plugin_instance_t {
  public:
@@ -125,33 +183,11 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
   }
 
  private:
-  // Per-edge approach state. Each edge is tracked independently so a disarm on
-  // one side never blocks the opposite side.
-  //
-  // A flip requires a fresh approach: the cursor must fully leave the approach
-  // zone (resetting state) then re-enter and reach the edge within
-  // max_approach_ms. Lingering disarms. Firing disarms. The only way to re-arm
-  // is to leave the approach zone entirely.
-  struct approach_state_t {
-    // in_zone: was the cursor in this approach zone on the previous event?
-    // Snapshotted before update_approach_state runs so the entry event can
-    // never fire: entry_time is just being set and no traversal time has
-    // been measured yet.
-    bool in_zone = false;
-    bool disarmed = false;
-    steady_clock_t::time_point entry_time{};
-
-    void reset() {
-      in_zone = false;
-      disarmed = false;
-      entry_time = {};
-    }
-  };
-
-  approach_state_t left_approach;
-  approach_state_t right_approach;
-  approach_state_t top_approach;
-  approach_state_t bottom_approach;
+  desk_state_t& desk = g_desk;
+  approach_state_t& left_approach = desk.left;
+  approach_state_t& right_approach = desk.right;
+  approach_state_t& top_approach = desk.top;
+  approach_state_t& bottom_approach = desk.bottom;
 
   // Which of this output's edges are exterior (on the layout's outer boundary).
   // An interior edge abuts a neighbouring output; flipping there is suppressed
@@ -173,8 +209,6 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
   // Cached modifier bitmask: recomputed only on config change.
   uint32_t cached_mods = 0;
 
-  // Throttle.
-  steady_clock_t::time_point last_check{};
 
   // Determine which edges of this output sit on the outer boundary of the whole
   // output layout. An edge is INTERIOR if some other output is adjacent on that
@@ -277,9 +311,9 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
     if (effective_check_interval <= 0) return false;
 
     const auto dt = std::chrono::milliseconds(effective_check_interval);
-    if ((now - last_check) < dt) return true;
+    if ((now - desk.last_check) < dt) return true;
 
-    last_check = now;
+    desk.last_check = now;
     return false;
   }
 
@@ -326,9 +360,11 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
     return false;
   }
 
+  // depth: how far from this edge's line the approach came from (the
+  // deeper of the previous sample and this one); read on entry only.
   void update_approach_state(approach_state_t& state, bool in_zone_now,
                              steady_clock_t::time_point now, int max_ms,
-                             const char *name) {
+                             int depth, const char *name) {
     if (!in_zone_now) {
       state.reset();
       return;
@@ -337,9 +373,11 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
     if (!state.in_zone) {
       // Entry event: record time but do not allow firing yet. in_zone=true on
       // the next event means traversal has begun.
+      state.reset();
       state.in_zone = true;
-      state.disarmed = false;
       state.entry_time = now;
+      state.entry_depth = depth;
+      if (depth < (effective_ap + 1) / 2) state.disarm("came in sideways");
 
       if ((bool)debug_log)
         LOGI("EDGEFLIP: entered ", name, " approach zone");
@@ -354,13 +392,30 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
           std::chrono::duration_cast<ms>(now - state.entry_time).count();
 
       if (elapsed >= max_ms) {
-        state.disarmed = true;
+        state.disarm("lingered");
 
         if ((bool)debug_log)
           LOGI("EDGEFLIP: ", name, " approach disarmed (lingered ", elapsed,
                " ms)");
       }
     }
+  }
+
+  static long ms_since(steady_clock_t::time_point t,
+                       steady_clock_t::time_point now) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now - t)
+        .count();
+  }
+
+  // A push that reached the edge and was refused: one line per approach, so
+  // the log says what the thresholds turn away (for tuning them).
+  void report_refusal(bool at, approach_state_t& st, const char *edge,
+                      steady_clock_t::time_point now) {
+    if (!at || !st.in_zone || !st.disarmed || st.reported) return;
+    st.reported = true;
+    LOGI("EDGEFLIP: refused ", edge, " on ", output->handle->name, ": ",
+         st.why, " (", ms_since(st.entry_time, now), " ms from ",
+         st.entry_depth, " px)");
   }
 
   void reset_all_state() {
@@ -378,8 +433,6 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
       return;
     }
 
-    if (throttled(now)) return;
-
     const auto cursor = wf::get_core().get_cursor_position();
     const wf::point_t ipos{(int)cursor.x, (int)cursor.y};
     // MUST be layout geometry (global coords), not relative ({0,0,w,h}).
@@ -392,12 +445,17 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
     // in one space; this is the same call compute_exterior_edges() uses.
     const auto og = output->get_layout_geometry();
 
-    // Cursor outside this output?
+    // Cursor outside this output? Then it is another instance's to judge,
+    // and the shared state is left exactly as it is.
     if ((ipos.x < og.x) || (ipos.y < og.y) || (ipos.x >= og.x + og.width) ||
         (ipos.y >= og.y + og.height)) {
-      reset_all_state();
       return;
     }
+
+    // The throttle is the desk's too, so only the owner may spend it: an
+    // instance that tests it before knowing the pointer is its own takes
+    // the check and leaves the owner throttled.
+    if (throttled(now)) return;
 
     const int lx = ipos.x - og.x;
     const int ly = ipos.y - og.y;
@@ -449,13 +507,23 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
 
     // Update all approach states unconditionally: entry_time and disarm state
     // must stay accurate whether or not we're at the edge.
+    // Depth to each edge LINE from the previous sample (wherever it was, on
+    // any output) and from this one; the deeper counts.
+    const wf::point_t pv = desk.have_prev ? desk.prev : ipos;
+    const int ox = (int)og.x, oy = (int)og.y;
+    const int right_x = ox + (int)og.width - 1;
+    const int bottom_y = oy + (int)og.height - 1;
     update_approach_state(left_approach, in_left_approach, now, max_ap_ms,
-                          "left");
+                          std::max(pv.x - ox, lx), "left");
     update_approach_state(right_approach, in_right_approach, now, max_ap_ms,
-                          "right");
-    update_approach_state(top_approach, in_top_approach, now, max_ap_ms, "top");
+                          std::max(right_x - pv.x, right_x - ipos.x), "right");
+    update_approach_state(top_approach, in_top_approach, now, max_ap_ms,
+                          std::max(pv.y - oy, ly), "top");
     update_approach_state(bottom_approach, in_bottom_approach, now, max_ap_ms,
+                          std::max(bottom_y - pv.y, bottom_y - ipos.y),
                           "bottom");
+    desk.prev = ipos;
+    desk.have_prev = true;
 
     if (!now_at_edge) return;
 
@@ -485,6 +553,10 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
     if (target_dx == 0 && target_dy == 0) {
       if ((bool)debug_log)
         LOGI("EDGEFLIP: at edge but disarmed or not yet in zone");
+      report_refusal(at_left, left_approach, "left", now);
+      report_refusal(at_right, right_approach, "right", now);
+      report_refusal(at_top, top_approach, "top", now);
+      report_refusal(at_bottom, bottom_approach, "bottom", now);
       return;
     }
 
@@ -510,10 +582,10 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
             LOGI("EDGEFLIP: boundary blocks flip dx=", target_dx,
                  " dy=", target_dy, " at workspace ", cur.x, ",", cur.y);
 
-          if (target_dx == -1) left_approach.disarmed = true;
-          if (target_dx == 1) right_approach.disarmed = true;
-          if (target_dy == -1) top_approach.disarmed = true;
-          if (target_dy == 1) bottom_approach.disarmed = true;
+          if (target_dx == -1) left_approach.disarm("at the grid's end");
+          if (target_dx == 1) right_approach.disarm("at the grid's end");
+          if (target_dy == -1) top_approach.disarm("at the grid's end");
+          if (target_dy == 1) bottom_approach.disarm("at the grid's end");
           return;
         }
       }
@@ -522,6 +594,16 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
     if ((bool)debug_log)
       LOGI("EDGEFLIP: firing dx=", target_dx, " dy=", target_dy, " at (", lx,
            ",", ly, ")");
+    {
+      auto& st = (target_dx < 0) ? left_approach
+          : (target_dx > 0) ? right_approach
+          : (target_dy < 0) ? top_approach : bottom_approach;
+      const char *edge = (target_dx < 0) ? "left" : (target_dx > 0) ? "right"
+          : (target_dy < 0) ? "top" : "bottom";
+      LOGI("EDGEFLIP: flip ", edge, " on ", output->handle->name, " after ",
+           ms_since(st.entry_time, now), " ms from ", st.entry_depth,
+           " px (dx=", target_dx, " dy=", target_dy, ")");
+    }
 
     // Flip THIS output only. wsync mirrors the resulting workspace change onto
     // the other outputs, so the array still moves in lockstep, but the delta
@@ -532,10 +614,10 @@ class edge_flipping_t : public wf::per_output_plugin_instance_t {
     // physically inside our approach zone: without this the next motion event
     // would fire again. Disarming forces a full withdraw-and-re-approach. Only
     // leaving the approach zone (triggering reset()) re-arms them.
-    left_approach.disarmed = true;
-    right_approach.disarmed = true;
-    top_approach.disarmed = true;
-    bottom_approach.disarmed = true;
+    left_approach.disarm("just flipped");
+    right_approach.disarm("just flipped");
+    top_approach.disarm("just flipped");
+    bottom_approach.disarm("just flipped");
   }
 
   // Apply a workspace delta to THIS output's wset. Honors wrap/clamp. Called
