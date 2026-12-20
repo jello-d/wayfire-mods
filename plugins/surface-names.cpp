@@ -16,6 +16,10 @@
 // following workspace changes, until toggled off. One toggle for the whole
 // desk, so all outputs show and hide together.
 //
+// AND A PEEK (surface-peek.hpp): an overview names one workspace, and that
+// workspace's labels draw on every output exactly as pinned, until the peek
+// ends. atlas's wall peeks at its selected cell.
+//
 // THE INPUT IS GENERIC. `labels` is a dynamic list whose entries are keyed
 // `<output>_workspace_<N>_<k>` (N row-major from 1, as workspace-names
 // counts; k any number, distinct per workspace) with the value
@@ -47,6 +51,8 @@
 #include <wayfire/signal-definitions.hpp>
 #include <wayfire/plugins/common/cairo-util.hpp>
 #include <wayfire/plugins/ipc/ipc-activator.hpp>
+
+#include "surface-peek.hpp"
 #include <wayfire/config/compound-option.hpp>
 
 #include <cmath>
@@ -70,6 +76,11 @@ struct label_t
 
 // Pinned by the toggle: plugin-wide, since one key shows every output.
 static bool g_pinned = false;
+
+// The workspace an overview is peeking at (surface-peek.hpp), plugin-wide
+// for the same reason: a wall cell is one workspace across every output.
+// Its labels draw at full alpha, the rest follow the fade as before.
+static std::optional<wf::point_t> g_peek;
 
 class label_render_instance_t : public wf::scene::render_instance_t
 {
@@ -219,6 +230,11 @@ class surface_names_output_t : public wf::per_output_plugin_instance_t
         {
             show();
         }
+
+        if (g_peek)
+        {
+            peek_changed();
+        }
     }
 
     void fini() override
@@ -252,6 +268,27 @@ class surface_names_output_t : public wf::per_output_plugin_instance_t
     {
         timer.disconnect();
         alpha_fade.animate(alpha_fade, 0);
+        output->render->damage_whole();
+    }
+
+    // A peek began, moved or ended (g_peek). The nodes exist only while
+    // showing, so a peek activates them; the post hook keeps them while it
+    // lasts. Each node is damaged as well as the output: an overview draws
+    // the workspaces from its own streams, which hear only node damage.
+    void peek_changed()
+    {
+        if (g_peek)
+        {
+            activate();
+            place();
+        }
+
+        set_alpha();
+        for (auto& n : nodes)
+        {
+            wf::scene::damage_node(n, n->get_bounding_box());
+        }
+
         output->render->damage_whole();
     }
 
@@ -462,7 +499,8 @@ class surface_names_output_t : public wf::per_output_plugin_instance_t
     {
         for (auto& n : nodes)
         {
-            n->set_alpha(alpha_fade);
+            n->set_alpha((g_peek && (n->ws == *g_peek)) ? 1.0 :
+                (double)alpha_fade);
         }
     }
 
@@ -556,7 +594,8 @@ class surface_names_output_t : public wf::per_output_plugin_instance_t
 
     wf::effect_hook_t post_hook = [=] ()
     {
-        if (!alpha_fade.running() && !timer.is_connected() && !g_pinned)
+        if (!alpha_fade.running() && !timer.is_connected() && !g_pinned &&
+            !g_peek)
         {
             deactivate();
         } else
@@ -571,10 +610,26 @@ class surface_names_t : public wf::plugin_interface_t,
 {
     wf::ipc_activator_t toggle{"surface-names/toggle"};
 
+    wf::signal::connection_t<wf::surface_peek::peek_signal> on_peek =
+        [=] (wf::surface_peek::peek_signal *ev)
+    {
+        if (ev->ws == g_peek)
+        {
+            return;
+        }
+
+        g_peek = ev->ws;
+        for (auto& [wo, inst] : output_instance)
+        {
+            inst->peek_changed();
+        }
+    };
+
   public:
     void init() override
     {
         init_output_tracking();
+        wf::get_core().connect(&on_peek);
         toggle.set_handler([=] (wf::output_t*, wayfire_view)
         {
             g_pinned = !g_pinned;
@@ -597,6 +652,8 @@ class surface_names_t : public wf::plugin_interface_t,
     void fini() override
     {
         g_pinned = false;
+        g_peek.reset();
+        on_peek.disconnect();
         fini_output_tracking();
     }
 };

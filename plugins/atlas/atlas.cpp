@@ -58,6 +58,7 @@
 #include "global-wall.hpp"
 #include "global-switcher.hpp"
 #include "global-ring.hpp"
+#include "../surface-peek.hpp"
 
 namespace
 {
@@ -381,8 +382,7 @@ class atlas_t : public wf::plugin_interface_t,
             auto cell = wall->cell_at(wf::get_core().get_cursor_position());
             if (cell && (*cell != wall_sel))
             {
-                wall_sel = *cell;
-                wall->set_selection(wall_sel);
+                select_cell(*cell);
             }
 
             return;
@@ -474,6 +474,7 @@ class atlas_t : public wf::plugin_interface_t,
         if (active && wall && !wall->closing() &&
             (current == atlas_mode_t::wall))
         {
+            peek({});
             wall->animate_out(defer_teardown);
             return;
         }
@@ -563,8 +564,7 @@ class atlas_t : public wf::plugin_interface_t,
                 (wf::color_t)background, (int)anim_duration,
                 (double)inactive_brightness);
             wall->start();
-            wall_sel = wall_current_ws();
-            wall->set_selection(wall_sel);
+            select_cell(wall_current_ws());
         }
         else   // switch_ / switch_all
         {
@@ -604,6 +604,11 @@ class atlas_t : public wf::plugin_interface_t,
         wall_btn_down = false;
         wall_dragging = false;
         drag_view     = nullptr;
+        if (wall)
+        {
+            peek({});   // a click's switch, a cancel: the labels end too
+        }
+
         switcher.reset();      // remove the switcher overlay node (dtor stops)
         ring.reset();          // remove the ring overlay node (dtor stops)
         wall.reset();          // remove the wall node (destructor stops it)
@@ -839,12 +844,28 @@ class atlas_t : public wf::plugin_interface_t,
 
     void move_sel(int dx, int dy, wf::dimensions_t grid)
     {
-        wall_sel.x = std::clamp(wall_sel.x + dx, 0, grid.width - 1);
-        wall_sel.y = std::clamp(wall_sel.y + dy, 0, grid.height - 1);
+        select_cell({std::clamp(wall_sel.x + dx, 0, grid.width - 1),
+            std::clamp(wall_sel.y + dy, 0, grid.height - 1)});
+    }
+
+    // The ONE place the wall's selection changes: lit cell, and the peek
+    // that has surface-names label that workspace as <super>i would
+    // (surface-peek.hpp). The peek ends when the wall starts to close.
+    void select_cell(wf::point_t cell)
+    {
+        wall_sel = cell;
         if (wall)
         {
             wall->set_selection(wall_sel);
         }
+
+        peek(wall_sel);
+    }
+
+    void peek(std::optional<wf::point_t> ws)
+    {
+        wf::surface_peek::peek_signal ev{ws};
+        wf::get_core().emit(&ev);
     }
 
     // Finish a drag: move the grabbed view to the workspace the preview aims

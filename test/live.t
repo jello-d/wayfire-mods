@@ -2245,16 +2245,34 @@ session_edgedesk() {
 # wallpaper colour; cell (1,1)'s drawn box is measured, the side strip must
 # read the backdrop, and a click at (450,632) must land on cell (0,3):
 # the old, unfitted hit test read that point as (1,3).
+# wall_reds <ppm> <x0> <y0> <x1> <y1>: label-red pixels in that box
+wall_reds() {
+  python3 -I -c 'import sys
+d = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w = int(d[1].split()[0]); px = d[3]
+x0, y0, x1, y1 = map(int, sys.argv[2:6])
+n = 0
+for y in range(y0, y1 + 1):
+    for x in range(x0, x1 + 1):
+        r, g, b = px[(y * w + x) * 3:(y * w + x) * 3 + 3]
+        n += r > 120 and g < 40 and b < 40
+print(n)' "$@"
+}
+
 session_atlaswall() {
   _w=$T/atlaswall; mkdir -p "$_w"; : > "$_w/map"
   for _x in 0 1 2; do for _y in 0 1 2 3; do
     ppm "$_w/c$_x$_y.ppm" 64 36 "$((40 + 60 * _x)) $((40 + 50 * _y)) 200"
     echo "$_x $_y $_w/c$_x$_y.ppm" >> "$_w/map"
   done; done
-  printf '%s\n' '[core]' \
-    'plugins = ipc ipc-rules stipc vswitch workspace-wallpaper atlas' \
+  _pl='ipc ipc-rules stipc vswitch workspace-wallpaper atlas surface-names'
+  printf '%s\n' '[core]' "plugins = $_pl" \
     'xwayland = false' 'vwidth = 3' 'vheight = 4' '' \
     '[workspace-wallpaper]' "manifest = $_w/map" '' \
+    '[surface-names]' 'background_color = \#FF0000FF' \
+    'text_color = \#FF0000FF' 'show_unlabelled = false' \
+    'HEADLESS-1_workspace_1_1 = 0 0 0.3 0.3 home' \
+    'HEADLESS-1_workspace_5_1 = 0 0 0.3 0.3 five' '' \
     '[output:HEADLESS-1]' 'mode = 1280x720@60000' 'position = 0,0' \
     > "$T/atlaswall.ini"
   start_wayfire "$T/s20" "$T/atlaswall.ini" 1
@@ -2279,19 +2297,25 @@ def find(c, tol):
 xs, ys = find((70, 63, 140), 2)
 hx, hy = find((40, 40, 200), 0)
 if not xs or not hx:
-    print("none 0 0 0 0 0"); sys.exit()
+    print("none 0 0 0 0 0 0 0 0 0 0 0 0 0"); sys.exit()
 cw, ch = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
 ok = abs(cw / ch - w / h) <= 0.02 * w / h
 print("%dx%d %d %d %d %d %d" % (cw, ch, ok, (min(xs) + max(xs)) // 2,
       (min(ys) + max(ys)) // 2, (min(hx) + max(hx)) // 2,
-      (min(hy) + max(hy)) // 2))' "$S/wall.ppm")
+      (min(hy) + max(hy)) // 2),
+      min(xs), min(ys), max(xs), max(ys), min(hx), min(hy), max(hx),
+      max(hy))' "$S/wall.ppm")
   set -- $_box
+  _c11="${7} ${8} ${9} ${10}"; _c00="${11} ${12} ${13} ${14}"
   _side=$(pixel 50 300)
   [ "$2" = 1 ] && [ "$_side" = "25 25 25" ]
   check atlas-aspect $? "cell (1,1) drawn $1 (want 16:9 within 2%), side
     strip [$_side] (want the backdrop 25 25 25)"
+  _open="$(wall_reds "$S/wall.ppm" $_c00) $(wall_reds "$S/wall.ppm" $_c11)"
   ipc stipc/move_cursor "{\"x\": $3, \"y\": $4}" > /dev/null; sleep 0.3
   _lit=$(pixel "$3" "$4"); _dim=$(pixel "$5" "$6")
+  WAYLAND_DISPLAY=$WLD XDG_RUNTIME_DIR=$RUN grim -t ppm "$S/hover.ppm"
+  _hov="$(wall_reds "$S/hover.ppm" $_c00) $(wall_reds "$S/hover.ppm" $_c11)"
   python3 -I -c 'import sys
 l, d = [list(map(int, a.split())) for a in sys.argv[1:3]]
 sys.exit(0 if l == [100, 90, 200] and
@@ -2299,6 +2323,12 @@ sys.exit(0 if l == [100, 90, 200] and
     "$_lit" "$_dim"
   check atlas-hover $? "hovering cell (1,1) lit it [$_lit] (want 100 90
     200) and dimmed the start cell (0,0) [$_dim] (want 28 28 140, +-2)"
+  # Red label px in cells (0,0) and (1,1): open, then hovered on (1,1).
+  set -- $_open $_hov
+  [ "$1" -gt 20 ] && [ "$2" = 0 ] && [ "$3" = 0 ] && [ "$4" -gt 20 ]
+  check atlas-names $? "surface-names labels follow the selection: red px
+    in (0,0),(1,1) at open [$_open] (want >20, 0), hovering (1,1) [$_hov]
+    (want 0, >20)"
   ipc stipc/move_cursor '{"x": 450, "y": 632}' > /dev/null; sleep 0.2
   ipc stipc/feed_button '{"combo": "BTN_LEFT", "mode": "press"}' > /dev/null
   ipc stipc/feed_button '{"combo": "BTN_LEFT", "mode": "release"}' \
