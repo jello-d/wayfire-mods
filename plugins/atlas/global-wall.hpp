@@ -83,7 +83,8 @@ class global_wall_t
 
     // The single-key legend: a keycap reading `label` in the top-left
     // corner of each listed cell (replacing any earlier set), drawn above
-    // the dimming so it never fades.
+    // the dimming so it never fades. A cell listed twice gets its caps in
+    // a row, in list order.
     void set_keys(
         const std::vector<std::pair<wf::point_t, std::string>>& keys,
         const keycap_style_t& style);

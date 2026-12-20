@@ -12,8 +12,8 @@
 //
 // MODES, as built: WALL is the global workspace grid, interactive (the
 // pointer or the arrow keys select a cell, the rest dim; a click or Enter
-// goes there; Tab and Shift-Tab step in reading order; drag a window to
-// another workspace), letterboxed to keep
+// goes there; Tab goes back to the workspace before this one, marked TAB;
+// drag a window to another workspace), letterboxed to keep
 // each workspace's aspect. A cell with a key (wall-keys.hpp) shows it as a
 // badge, and that one key goes straight there; Shift with it brings the
 // window that was focused when the wall opened. RING and RING_ALL lay the
@@ -47,6 +47,7 @@
 #include <wayfire/core.hpp>
 #include <wayfire/output.hpp>
 #include <wayfire/output-layout.hpp>
+#include <wayfire/signal-definitions.hpp>
 #include <wayfire/scene.hpp>
 #include <wayfire/scene-input.hpp>
 #include <wayfire/render-manager.hpp>
@@ -263,11 +264,20 @@ class atlas_t : public wf::plugin_interface_t,
             return toggle(atlas_mode_t::switch_all);
         });
 
+        for (auto *wo : wf::get_core().output_layout->get_outputs())
+        {
+            wo->connect(&on_ws_changed);
+        }
+
+        wf::get_core().output_layout->connect(&on_output_added);
+        ws_now = wall_current_ws();
         LOGI("ATLAS init: BUILD=", __DATE__, " ", __TIME__);
     }
 
     void fini() override
     {
+        on_ws_changed.disconnect();
+        on_output_added.disconnect();
         forget_pending();
         deactivate();
     }
@@ -319,9 +329,11 @@ class atlas_t : public wf::plugin_interface_t,
           case KEY_DOWN:  move_sel(0, 1, grid);  held_nav(); break;
 
           case KEY_TAB:
-            step_sel((wf::get_core().seat->get_keyboard_modifiers() &
-                WLR_MODIFIER_SHIFT) ? -1 : 1, grid);
-            held_nav();
+            if (auto back = last_ws_in_grid())
+            {
+                jump(*back);   // Shift+Tab carries, as Shift+key does
+            }
+
             break;
 
           case KEY_ENTER:
@@ -389,6 +401,11 @@ class atlas_t : public wf::plugin_interface_t,
             for (const auto& k : wall_keyset)
             {
                 badges.emplace_back(k.cell, k.label);
+            }
+
+            if (auto back = last_ws_in_grid())
+            {
+                badges.emplace_back(*back, "TAB");
             }
 
             wall->set_keys(badges, key_style());
@@ -1054,13 +1071,42 @@ class atlas_t : public wf::plugin_interface_t,
                                 : wf::point_t{0, 0};
     }
 
-    // Tab and Shift-Tab: the next or previous cell in reading order,
-    // wrapping at either end.
-    void step_sel(int d, wf::dimensions_t grid)
+    // TAB GOES BACK: the workspace before the current one, so two far
+    // apart flip with one key. Tracked from every output's workspace
+    // changes; wsync mirrors a switch onto each output, so a change to the
+    // workspace already current is the same switch again and is ignored.
+    std::optional<wf::point_t> ws_now, ws_last;
+
+    wf::signal::connection_t<wf::workspace_changed_signal> on_ws_changed =
+        [=] (wf::workspace_changed_signal *ev)
     {
-        const int n = grid.width * grid.height;
-        const int i = ((wall_sel.y * grid.width + wall_sel.x + d) % n + n) % n;
-        select_cell({i % grid.width, i / grid.width});
+        if ((ev->new_viewport == ev->old_viewport) ||
+            (ws_now && (ev->new_viewport == *ws_now)))
+        {
+            return;
+        }
+
+        ws_last = ws_now.value_or(ev->old_viewport);
+        ws_now  = ev->new_viewport;
+    };
+
+    wf::signal::connection_t<wf::output_added_signal> on_output_added =
+        [=] (wf::output_added_signal *ev)
+    {
+        ev->output->connect(&on_ws_changed);
+    };
+
+    std::optional<wf::point_t> last_ws_in_grid()
+    {
+        auto grid = wall_grid();
+        if (!ws_last || (*ws_last == wall_current_ws()) || (ws_last->x < 0) ||
+            (ws_last->y < 0) || (ws_last->x >= grid.width) ||
+            (ws_last->y >= grid.height))
+        {
+            return std::nullopt;
+        }
+
+        return ws_last;
     }
 
     // HOLD AND RELEASE: opened by a binding with a modifier held, moving

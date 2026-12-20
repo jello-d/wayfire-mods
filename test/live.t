@@ -2454,14 +2454,16 @@ sys.exit(0 if l == [100, 90, 200] and
 # top-left corner, counted by its default fill, neon green (56,255,20),
 # which blue never is. Counted at FULL colour: a cap the dimming wash
 # reached would not match, so this also holds "drawn above the wash".
+# (an optional third number shifts the counted box right, past a cell's
+# first cap to where a second one, TAB, sits)
 key_badge() {
   python3 -I -c 'import sys
 d = open(sys.argv[1], "rb").read().split(b"\n", 3)
 w, h = map(int, d[1].split()); px = d[3]; s = 1280 / 3880
 out = []
 for c in sys.argv[2:]:
-    i, j = map(int, c.split(","))
-    x0, y0 = int(1300 * i * s) + 6, int(119 + 740 * j * s) + 6
+    i, j, dx = (list(map(int, c.split(","))) + [0])[:3]
+    x0, y0 = int(1300 * i * s) + 6 + dx, int(119 + 740 * j * s) + 6
     def cap(x, y):
         r, g, b = px[(y * w + x) * 3:(y * w + x) * 3 + 3]
         return abs(r - 56) <= 8 and g >= 245 and abs(b - 20) <= 8
@@ -2544,18 +2546,20 @@ session_atlaskeys() {
   check atlas-over-slide $? "wall asked mid-slide, then 1: [$_s1] (want
     0,0, it opened), asked twice mid-slide, then 1: [$_s2] (want 2,0)"
 
-  # Tab steps in reading order and wraps: from (2,0), Tab Tab Shift-Tab
-  # is (0,1); from there Tab Tab Tab wraps to (0,0).
+  # Tab goes back: on (2,0), come from (0,0), the wall marks (0,0) with a
+  # TAB cap beside its own key (none beside the current cell's), and Tab
+  # flips (0,0), (2,0), (0,0).
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6; key_shot tab
+  _tc=$(key_badge "$S/tab.ppm" 0,0,55 2,0,55)
+  ring_key KEY_TAB; sleep 0.3; _t1=$(ring_ws)
   ipc atlas/wall '{}' > /dev/null; sleep 0.6
-  ring_key KEY_TAB; ring_key KEY_TAB
-  key_down KEY_LEFTSHIFT; ring_key KEY_TAB; key_up KEY_LEFTSHIFT
-  ring_key KEY_ENTER; sleep 0.3; _t1=$(ring_ws)
+  ring_key KEY_TAB; sleep 0.3; _t1="$_t1 $(ring_ws)"
   ipc atlas/wall '{}' > /dev/null; sleep 0.6
-  ring_key KEY_TAB; ring_key KEY_TAB; ring_key KEY_TAB
-  ring_key KEY_ENTER; sleep 0.3; _t2=$(ring_ws)
-  [ "$_t1|$_t2" = "0,1|0,0" ]
-  check atlas-tab $? "Tab Tab Shift-Tab Enter from (2,0) went to $_t1
-    (want 0,1); Tab x3 Enter from there went to $_t2 (want 0,0)"
+  ring_key KEY_TAB; sleep 0.3; _t1="$_t1 $(ring_ws)"
+  set -- $_tc
+  [ "$1" -gt 500 ] && [ "$2" = 0 ] && [ "$_t1" = "0,0 2,0 0,0" ]
+  check atlas-tab $? "TAB cap px beside (0,0)'s key and the current
+    (2,0)'s [$_tc] (want >500, 0); Tab x3 went [$_t1] (want 0,0 2,0 0,0)"
 
   # Hold and release: opened with Super held, Right then letting Super go
   # commits; a tap (Super up with no move) leaves the wall open for M.
@@ -2691,6 +2695,28 @@ print("%d %d" % (sum(p[0] for p in pts) // len(pts),
   _live_stop
 }
 
+# Tab on TWO outputs: every switch is announced once per output, and the
+# second announcement of the same switch must not overwrite "last" with
+# the current workspace (Tab would then do nothing on any docked desk).
+session_atlastab() {
+  printf '%s\n' '[core]' 'plugins = ipc ipc-rules stipc vswitch atlas' \
+    'xwayland = false' 'vwidth = 3' 'vheight = 1' '' \
+    '[atlas]' 'anim_duration = 100' '' \
+    '[output:HEADLESS-1]' 'mode = 1280x720@60000' '' \
+    '[output:HEADLESS-2]' 'mode = 1280x720@60000' > "$T/atlastab.ini"
+  start_wayfire "$T/s24" "$T/atlastab.ini" 2
+  sleep 0.5
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6
+  ring_key KEY_3; sleep 0.3; _a=$(ring_ws)
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6
+  ring_key KEY_TAB; sleep 0.3; _b=$(ring_ws)
+  [ "$_a|$_b" = "2,0|0,0" ]
+  check atlas-tab-outputs $? "two outputs: 3 went to $_a (want 2,0), then
+    Tab to $_b (want 0,0)"
+  alive || died atlas-tab-outputs
+  _live_stop
+}
+
 # Ring hints on three windows laid out as the ring's 2-column grid will
 # place them: alpha top-left, delta top-right, beta bottom-left. Grid
 # order (alpha delta beta) is not the order they were created in, so
@@ -2815,6 +2841,7 @@ session_edgedesk
 session_atlaswall
 session_atlasring
 session_atlaskeys
+session_atlastab
 session_atlashints
 [ "$FAILS" = 0 ] || fail "$FAILS live check(s) failed against $P"
 pass "$CHECKS checks against $P"

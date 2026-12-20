@@ -111,6 +111,7 @@ class wall_node_t : public wf::scene::node_t
     {
         wf::point_t cell;
         keycap_t cap;
+        double dx = 0;   // right of the cell's earlier caps (key, then TAB)
     };
     std::vector<std::unique_ptr<badge_t>> badges;
 
@@ -561,8 +562,11 @@ class wall_render_instance_t : public wf::scene::render_instance_t
         for (auto& b : self->badges)
         {
             auto tex = b->cap.tex.get_texture();
-            auto g   = keycap_rect(b->cap, wf::scale_box(A, B,
-                self->cell_rect(b->cell.x, b->cell.y)));
+            auto box = wf::scale_box(A, B,
+                self->cell_rect(b->cell.x, b->cell.y));
+            box.x     += b->dx;
+            box.width -= b->dx;
+            auto g = keycap_rect(b->cap, box);
             if (tex && (g.width > 0))
             {
                 data.pass->add_texture(tex, data.target, g, data.damage,
@@ -717,6 +721,14 @@ void global_wall_t::set_keys(
         auto b = std::make_unique<wall_node_t::badge_t>();
         b->cell = cell;
         render_keycap(b->cap, label, style, sc);
+        for (const auto& o : wn->badges)
+        {
+            if (o->cell == cell)
+            {
+                b->dx += std::round(o->cap.tex.get_size().width / sc) + 6;
+            }
+        }
+
         wn->badges.push_back(std::move(b));
     }
 
