@@ -2558,7 +2558,7 @@ session_atlaskeys() {
   ring_key KEY_TAB; sleep 0.3; _t1="$_t1 $(ring_ws)"
   set -- $_tc
   [ "$1" -gt 500 ] && [ "$2" = 0 ] && [ "$_t1" = "0,0 2,0 0,0" ]
-  check atlas-tab $? "TAB cap px beside (0,0)'s key and the current
+  check atlas-tab $? "<Tab> cap px beside (0,0)'s key and the current
     (2,0)'s [$_tc] (want >500, 0); Tab x3 went [$_t1] (want 0,0 2,0 0,0)"
 
   # Hold and release: opened with Super held, Right then letting Super go

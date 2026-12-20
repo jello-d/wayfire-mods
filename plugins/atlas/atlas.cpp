@@ -12,7 +12,7 @@
 //
 // MODES, as built: WALL is the global workspace grid, interactive (the
 // pointer or the arrow keys select a cell, the rest dim; a click or Enter
-// goes there; Tab goes back to the workspace before this one, marked TAB;
+// goes there; Tab goes back to the workspace before this one, marked <Tab>;
 // drag a window to another workspace), letterboxed to keep
 // each workspace's aspect. A cell with a key (wall-keys.hpp) shows it as a
 // badge, and that one key goes straight there; Shift with it brings the
@@ -405,7 +405,7 @@ class atlas_t : public wf::plugin_interface_t,
 
             if (auto back = last_ws_in_grid())
             {
-                badges.emplace_back(*back, "TAB");
+                badges.emplace_back(*back, "<Tab>");
             }
 
             wall->set_keys(badges, key_style());
