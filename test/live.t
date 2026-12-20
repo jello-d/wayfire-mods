@@ -2697,9 +2697,10 @@ caps_shown() {
 }
 session_atlashints() {
   printf '%s\n' '[core]' \
-    'plugins = ipc ipc-rules stipc vswitch atlas' \
+    'plugins = ipc ipc-rules stipc vswitch atlas directional-focus' \
     'xwayland = false' 'vwidth = 3' 'vheight = 1' '' \
     '[atlas]' 'anim_duration = 100' '' \
+    '[directional-focus]' 'focus_right = <super> KEY_RIGHT' '' \
     '[output:HEADLESS-1]' 'mode = 1280x720@60000' 'position = 0,0' \
     > "$T/atlashints.ini"
   start_wayfire "$T/s23" "$T/atlashints.ini" 1
@@ -2745,6 +2746,17 @@ session_atlashints() {
   check ring-hint-two $? "caps [$_c3] then after S [$_c1] (want one left),
     focus after S [$_mid] (want alpha, not yet picked), after A [$_p2]
     (want beta), S Z A S [$_p3] (want delta), S S A [$_p4] (want beta)"
+
+  # A binding on the same keys stands aside while the ring is open: with
+  # directional-focus on Super+Right, Super+Right then Escape leaves focus
+  # on alpha (it used to move real focus to delta under the ring).
+  ipc window-rules/focus-view "{\"id\": $_a}" > /dev/null; sleep 0.3
+  ipc atlas/ring '{}' > /dev/null; sleep 0.5
+  key_down KEY_LEFTMETA; ring_key KEY_RIGHT; key_up KEY_LEFTMETA
+  ring_key KEY_ESC; sleep 0.4; _k1=$(focused_app)
+  [ "$_k1" = alpha ]
+  check ring-keeps-keys $? "Super+Right then Escape in the ring left
+    $_k1 focused (want alpha)"
 
   # Hold and release in the ring: Super held, Right, Super up picks the
   # thumbnail right of alpha's, delta's.

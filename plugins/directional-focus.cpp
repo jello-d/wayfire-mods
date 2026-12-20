@@ -127,6 +127,16 @@ class directional_focus_t : public wf::plugin_interface_t
 
     bool move(dir_t dir)
     {
+        // A plugin holds the input (atlas, expo, scale): decline, so the
+        // key reaches it. Otherwise Super+Right with the ring open, held
+        // for a hold-and-release pick, moved real focus under the overlay
+        // and the ring never saw the key.
+        auto *wo = wf::get_core().seat->get_active_output();
+        if (wo && !wo->can_activate_plugin(wf::CAPABILITY_GRAB_INPUT))
+        {
+            return false;
+        }
+
         auto views = atlas::current_ws_views();
         if (views.empty())
         {
