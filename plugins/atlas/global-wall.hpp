@@ -20,7 +20,9 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include <wayfire/geometry.hpp>
 #include <wayfire/output.hpp>
@@ -77,6 +79,11 @@ class global_wall_t
     // it stays lit while every other cell dims to inactive_brightness, as
     // the ring does. nullopt lights every cell.
     void set_selection(std::optional<wf::point_t> cell);
+
+    // The single-key legend: a badge reading `label` in the top-left corner
+    // of each listed cell (replacing any earlier set); dims with its cell.
+    void set_keys(
+        const std::vector<std::pair<wf::point_t, std::string>>& keys);
 
     // Tint the grabbed view blue, "this is the window a drag will move", or
     // nullptr to clear. The blue preview shows the window at its OWN position

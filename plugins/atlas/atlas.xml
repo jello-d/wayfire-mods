@@ -89,6 +89,27 @@
                     via a config reload.</_long>
                 <default>250</default>
             </option>
+
+            <option name="wall_keys" type="dynamic-list" type-hint="dict">
+                <_short>Wall keys</_short>
+                <_long>Single keys that jump straight to a workspace from the
+                wall, shown as a badge in its cell. Keyed workspace_N (N
+                row-major from 1), each value one key (a-z, 0-9 or one of
+                - = [ ] ; ' , . /). Shift with the key brings the focused
+                window along.</_long>
+                <entry prefix="" type="string">
+                    <_short>Key</_short>
+                    <_long>One key</_long>
+                </entry>
+            </option>
+
+            <option name="wall_keys_default" type="string">
+                <_short>Default wall keys</_short>
+                <_long>Keys handed out in order, row-major, to every workspace
+                wall_keys does not name, skipping keys it already uses. Empty
+                gives those workspaces no key.</_long>
+                <default>1 2 3 4 5 6 7 8 9 0 q w e r t y u i o p</default>
+            </option>
         </group>
 
         <group>

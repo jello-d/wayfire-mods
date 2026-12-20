@@ -13,7 +13,9 @@
 // MODES, as built: WALL is the global workspace grid, interactive (the
 // pointer or the arrow keys select a cell, the rest dim; a click or Enter
 // goes there; drag a window to another workspace), letterboxed to keep
-// each workspace's aspect. RING and RING_ALL lay the
+// each workspace's aspect. A cell with a key (wall-keys.hpp) shows it as a
+// badge, and that one key goes straight there; Shift with it brings the
+// window that was focused when the wall opened. RING and RING_ALL lay the
 // current (or every) workspace's windows out as thumbnails across all
 // outputs, titled, one selected (the pointer and the arrow keys move it);
 // a click or Enter focuses that window, crossing to its workspace from
@@ -56,6 +58,7 @@
 
 #include "../global-wset.hpp"
 #include "global-wall.hpp"
+#include "wall-keys.hpp"
 #include "global-switcher.hpp"
 #include "global-ring.hpp"
 #include "../surface-peek.hpp"
@@ -194,6 +197,10 @@ class atlas_t : public wf::plugin_interface_t,
     wf::option_wrapper_t<wf::color_t> background{"atlas/background"};
     wf::option_wrapper_t<double> inactive_brightness{
         "atlas/inactive_brightness"};
+    wf::option_wrapper_t<wf::config::compound_list_t<std::string>> wall_keys{
+        "atlas/wall_keys"};
+    wf::option_wrapper_t<std::string> wall_keys_default{
+        "atlas/wall_keys_default"};
 
     wf::ipc_activator_t bind_wall{"atlas/wall"};
     wf::ipc_activator_t bind_ring{"atlas/ring"};
@@ -206,6 +213,8 @@ class atlas_t : public wf::plugin_interface_t,
         grab.name = "atlas";
         grab.capabilities = wf::CAPABILITY_MANAGE_COMPOSITOR;
         grab.cancel = [this] () { deactivate(); };
+        wall_keys.set_callback([this] () { apply_wall_keys(); });
+        wall_keys_default.set_callback([this] () { apply_wall_keys(); });
 
         bind_wall.set_handler([this] (wf::output_t*, wayfire_view)
         {
@@ -288,7 +297,67 @@ class atlas_t : public wf::plugin_interface_t,
             break;
 
           default:
+            for (const auto& k : wall_keyset)
+            {
+                if (k.code == ev.keycode)
+                {
+                    jump(k.cell);
+                    break;
+                }
+            }
+
             break;
+        }
+    }
+
+    // A wall key: straight to that workspace, as a click on its cell. With
+    // Shift held, the window focused when the wall opened comes along.
+    void jump(wf::point_t cell)
+    {
+        auto mods  = wf::get_core().seat->get_keyboard_modifiers();
+        auto carry = wf::toplevel_cast(wall_carry.lock().get());
+        bool shift = mods & WLR_MODIFIER_SHIFT;
+        if ((bool)debug_log)
+        {
+            LOGI("ATLAS key: ws ", cell.x, ",", cell.y, shift ?
+                (carry ? " carrying" : " shift, nothing to carry") : "");
+        }
+
+        if (shift && carry && carry->is_mapped() && carry->get_output())
+        {
+            move_to_cell(carry, cell);
+        }
+
+        switch_workspace_all(cell);
+        deactivate();
+        if (shift && carry && carry->is_mapped() && carry->get_output())
+        {
+            atlas::focus(carry);
+        }
+    }
+
+    // The keys for the current grid, from the options; the open wall shows
+    // them at once. Called at open and whenever either option changes.
+    void apply_wall_keys()
+    {
+        auto grid = wall_grid();
+        std::vector<std::pair<std::string, std::string>> named;
+        for (const auto& [k, v] : wall_keys.value())
+        {
+            named.emplace_back(k, v);
+        }
+
+        wall_keyset = atlas::assign_wall_keys(grid.width, grid.height, named,
+            wall_keys_default);
+        if (wall)
+        {
+            std::vector<std::pair<wf::point_t, std::string>> badges;
+            for (const auto& k : wall_keyset)
+            {
+                badges.emplace_back(k.cell, k.label);
+            }
+
+            wall->set_keys(badges);
         }
     }
 
@@ -427,6 +496,8 @@ class atlas_t : public wf::plugin_interface_t,
     wf::pointf_t wall_press{0, 0};
     wayfire_toplevel_view drag_view = nullptr;
     wf::point_t wall_sel{0, 0};   // keyboard-selected cell in wall mode
+    std::vector<atlas::wall_key_t> wall_keyset;   // the wall's single keys
+    std::weak_ptr<wf::view_interface_t> wall_carry;   // Shift+key takes it
     std::vector<wf::output_t*> held;
     std::vector<std::unique_ptr<wf::input_grab_t>> input_grabs;
 
@@ -498,6 +569,15 @@ class atlas_t : public wf::plugin_interface_t,
     // with rollback in case the state changed underneath us.
     bool activate(atlas_mode_t mode)
     {
+        // Before any grab moves focus: the window a Shift+key carries.
+        if (auto v = wf::get_core().seat->get_active_view())
+        {
+            wall_carry = v->weak_from_this();
+        } else
+        {
+            wall_carry.reset();
+        }
+
         auto outputs = wf::get_core().output_layout->get_outputs();
         for (auto *wo : outputs)
         {
@@ -564,6 +644,7 @@ class atlas_t : public wf::plugin_interface_t,
                 (wf::color_t)background, (int)anim_duration,
                 (double)inactive_brightness);
             wall->start();
+            apply_wall_keys();
             select_cell(wall_current_ws());
         }
         else   // switch_ / switch_all
@@ -888,15 +969,7 @@ class atlas_t : public wf::plugin_interface_t,
                         cell.x, ",", cell.y, " tiled=", edges);
                 }
 
-                if (edges)
-                {
-                    wf::get_core().default_wm->tile_request(drag_view, edges,
-                        cell);
-                }
-                else if (auto ws = out->wset())
-                {
-                    ws->move_to_workspace(drag_view, cell);
-                }
+                move_to_cell(drag_view, cell);
 
                 damage_all();
             }
@@ -908,6 +981,20 @@ class atlas_t : public wf::plugin_interface_t,
 
         wall_dragging = false;
         drag_view = nullptr;
+    }
+
+    // Move a view to workspace `cell` on its OWN output (a view keeps its
+    // output, only its workspace changes), keeping its tiling.
+    void move_to_cell(wayfire_toplevel_view view, wf::point_t cell)
+    {
+        auto edges = view->pending_tiled_edges();
+        if (edges)
+        {
+            wf::get_core().default_wm->tile_request(view, edges, cell);
+        } else if (auto ws = view->get_output()->wset())
+        {
+            ws->move_to_workspace(view, cell);
+        }
     }
 
     void damage_all()

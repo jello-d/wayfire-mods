@@ -2448,6 +2448,101 @@ sys.exit(0 if l == [100, 90, 200] and
   _live_stop
 }
 
+# The wall's single keys on a 3x2 grid of flat blue workspaces. Cell (i,j)
+# sits at x = 1300 i s, y = 119 + 740 j s on screen, s = 1280/3880 (the
+# wall's 3880x1460 letterboxed into 1280x720); a badge is light text on a
+# dark box in its top-left corner, and blue has no light px at all.
+key_badge() {
+  python3 -I -c 'import sys
+d = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w, h = map(int, d[1].split()); px = d[3]; s = 1280 / 3880
+out = []
+for c in sys.argv[2:]:
+    i, j = map(int, c.split(","))
+    x0, y0 = int(1300 * i * s) + 6, int(119 + 740 * j * s) + 6
+    out.append(str(sum(1 for y in range(y0, y0 + 40) for x in range(x0, x0 + 50)
+                       if min(px[(y * w + x) * 3:(y * w + x) * 3 + 3]) > 150)))
+print(" ".join(out))' "$@"
+}
+key_shot() {
+  WAYLAND_DISPLAY=$WLD XDG_RUNTIME_DIR=$RUN grim -t ppm "$S/$1.ppm"
+}
+key_down() { ipc stipc/feed_key "{\"key\": \"$1\", \"state\": true}" \
+  > /dev/null; }
+key_up() { ipc stipc/feed_key "{\"key\": \"$1\", \"state\": false}" \
+  > /dev/null; }
+# key_view_ws <app-id>: "in" if the view is on the shown workspace
+key_view_ws() {
+  ipc window-rules/list-views | jpy "next(('in' if 0 <= v['geometry']['x']
+    < 1280 and 0 <= v['geometry']['y'] < 720 else 'out') for v in d
+    if v['app-id'] == '$1')"
+}
+session_atlaskeys() {
+  _w=$T/atlaskeys; mkdir -p "$_w"; : > "$_w/map"
+  ppm "$_w/blue.ppm" 64 36 "40 40 200"
+  for _x in 0 1 2; do for _y in 0 1; do
+    echo "$_x $_y $_w/blue.ppm" >> "$_w/map"
+  done; done
+  printf '%s\n' '[core]' \
+    'plugins = ipc ipc-rules stipc vswitch workspace-wallpaper atlas' \
+    'xwayland = false' 'vwidth = 3' 'vheight = 2' '' \
+    '[workspace-wallpaper]' "manifest = $_w/map" '' \
+    '[atlas]' 'anim_duration = 100' 'wall_keys_default = 1' \
+    'workspace_5 = m' '' \
+    '[output:HEADLESS-1]' 'mode = 1280x720@60000' 'position = 0,0' \
+    > "$T/atlaskeys.ini"
+  start_wayfire "$T/s22" "$T/atlaskeys.ini" 1
+  sleep 1
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6; key_shot open
+  # (0,0) takes the default 1, (1,1) is workspace_5 = m, (1,0) has none
+  _b=$(key_badge "$S/open.ppm" 0,0 1,0 1,1)
+  set -- $_b
+  [ "$1" -gt 20 ] && [ "$2" = 0 ] && [ "$3" -gt 20 ]
+  check atlas-key-badge $? "light badge px in cells (0,0) (1,0) (1,1)
+    [$_b] (want >20, 0, >20)"
+  ring_key KEY_M; sleep 0.3; _j1=$(ring_ws)
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6
+  ring_key KEY_Z; sleep 0.3; _jz=$(ring_ws)
+  ring_key KEY_1; sleep 0.3; _j2=$(ring_ws)
+  [ "$_j1|$_jz|$_j2" = "1,1|1,1|0,0" ]
+  check atlas-key-jump $? "M went to $_j1 (want 1,1), an unbound Z left
+    $_jz (want 1,1), 1 went to $_j2 (want 0,0)"
+
+  # Plain M leaves the focused window behind; Shift+M takes it along.
+  _f=$(ring_foot carried); place "$_f" 400 300 400 300
+  ipc window-rules/focus-view "{\"id\": $_f}" > /dev/null; sleep 0.3
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6
+  ring_key KEY_M; sleep 0.3; _p="$(ring_ws) $(key_view_ws carried)"
+  # Back with the wall's own key: atlas will not open while vswitch's
+  # animation holds the output, and that sometimes outlasts a fixed wait.
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6; ring_key KEY_1; sleep 0.3
+  ipc window-rules/focus-view "{\"id\": $_f}" > /dev/null; sleep 0.3
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6
+  key_down KEY_LEFTSHIFT; ring_key KEY_M; key_up KEY_LEFTSHIFT; sleep 0.3
+  _s="$(ring_ws) $(key_view_ws carried) $(focused_app)"
+  [ "$_p|$_s" = "1,1 out|1,1 in carried" ]
+  check atlas-key-carry $? "M: [$_p] (want 1,1 out), Shift+M: [$_s] (want
+    1,1 in carried)"
+
+  # A desk's map arrives over IPC, as tackup sends hwdp's: it replaces the
+  # ini's entries whole, and the next open shows and honours it. The
+  # explicit 1 outranks the defaults, so workspace 1 takes the next one, 2.
+  ipc wayfire/set-config-options '{"atlas/wall_keys": {"workspace_2": "1"},
+    "atlas/wall_keys_default": "1 2"}' > /dev/null
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6; key_shot ipc
+  _bi=$(key_badge "$S/ipc.ppm" 1,0 1,1)
+  ring_key KEY_1; sleep 0.3; _jx=$(ring_ws)
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6
+  ring_key KEY_2; sleep 0.3; _jx="$_jx $(ring_ws)"
+  set -- $_bi
+  [ "$1" -gt 20 ] && [ "$2" = 0 ] && [ "$_jx" = "1,0 0,0" ]
+  check atlas-key-ipc $? "after setting workspace_2 = 1, defaults 1 2:
+    badge px (1,0) (1,1) [$_bi] (want >20, 0), 1 then 2 went to [$_jx]
+    (want 1,0 0,0)"
+  alive || died atlas-key-ipc
+  _live_stop
+}
+
 # A ring pick (hover, click, arrows and Enter, Escape) and ring_all's
 # crossing to the pick's workspace, on two 500x400 windows laid left and
 # right (their thumbnails centre on (325,360) and (955,360) at gap 20) and
@@ -2559,5 +2654,6 @@ session_names
 session_edgedesk
 session_atlaswall
 session_atlasring
+session_atlaskeys
 [ "$FAILS" = 0 ] || fail "$FAILS live check(s) failed against $P"
 pass "$CHECKS checks against $P"

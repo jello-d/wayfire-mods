@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -22,6 +24,7 @@
 #include <wayfire/workspace-set.hpp>
 #include <wayfire/workspace-stream.hpp>
 #include <wayfire/plugins/common/util.hpp>
+#include <wayfire/plugins/common/cairo-util.hpp>
 
 namespace atlas
 {
@@ -99,6 +102,17 @@ class wall_node_t : public wf::scene::node_t
     const anim_driver_t *driver = nullptr;
     wf::point_t cur{0, 0};
     double inactive_brightness = 1.0;
+
+    // The single-key jumps' legend: one badge in each keyed cell's top-left
+    // corner, rendered at the largest output scale so it is crisp on the
+    // densest panel the overlay spans.
+    struct badge_t
+    {
+        wf::point_t cell;
+        wf::cairo_text_t text;
+        float scale = 1;
+    };
+    std::vector<std::unique_ptr<badge_t>> badges;
 
     bool dims() const
     {
@@ -516,6 +530,31 @@ class wall_render_instance_t : public wf::scene::render_instance_t
             }
         }
 
+        // Key badges, under the wash so they dim with their cell, faded in
+        // with the zoom; a cell too small for its badge (mid-zoom) has none.
+        for (auto& b : self->badges)
+        {
+            auto tex = b->text.get_texture();
+            auto px  = b->text.get_size();
+            if (!tex || (px.width <= 0) || (px.height <= 0))
+            {
+                continue;
+            }
+
+            auto cr = wf::scale_box(A, B,
+                self->cell_rect(b->cell.x, b->cell.y));
+            const double w = std::round(px.width / b->scale);
+            const double h = std::round(px.height / b->scale);
+            const double m = 10;
+            if ((w + 2 * m > cr.width) || (h + 2 * m > cr.height))
+            {
+                continue;
+            }
+
+            wf::geometry_t g{std::round(cr.x + m), std::round(cr.y + m), w, h};
+            data.pass->add_texture(tex, data.target, g, data.damage, (float)t);
+        }
+
         // Selection: every OTHER cell takes a black wash down to
         // inactive_brightness, the ring's cue, so the selected workspace
         // reads bold. It fades in with the zoom (t), so the open starts from
@@ -663,6 +702,43 @@ global_wall_t::drop_target(wf::pointf_t global) const
 {
     auto wn = std::dynamic_pointer_cast<wall_node_t>(node);
     return wn ? wn->drop_target(global) : std::nullopt;
+}
+
+void global_wall_t::set_keys(
+    const std::vector<std::pair<wf::point_t, std::string>>& keys)
+{
+    auto wn = std::dynamic_pointer_cast<wall_node_t>(node);
+    if (!wn)
+    {
+        return;
+    }
+
+    float sc = 1;
+    for (auto *wo : wf::get_core().output_layout->get_outputs())
+    {
+        sc = std::max(sc, (float)wo->handle->scale);
+    }
+
+    wn->badges.clear();
+    for (const auto& [cell, label] : keys)
+    {
+        if ((cell.x < 0) || (cell.x >= wn->grid_w) || (cell.y < 0) ||
+            (cell.y >= wn->grid_h))
+        {
+            continue;
+        }
+
+        auto b = std::make_unique<wall_node_t::badge_t>();
+        b->cell  = cell;
+        b->scale = sc;
+        wf::cairo_text_t::params par(20, wf::color_t{0, 0, 0, 0.65},
+            wf::color_t{1, 1, 1, 1}, sc);
+        par.exact_size = true;   // the texture IS the badge, not a 400x100
+        b->text.render_text(" " + label + " ", par);
+        wn->badges.push_back(std::move(b));
+    }
+
+    wf::scene::damage_node(node, wn->get_bounding_box());
 }
 
 void global_wall_t::set_selection(std::optional<wf::point_t> cell)
