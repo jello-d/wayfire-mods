@@ -143,6 +143,12 @@
 #                   windows; a personal token activates anything; a token
 #                   with no creating surface cannot pull focus INTO an enclave
 #                   (stock honours all seven)
+#   activation-ipc  xdg-activation/activate-view raises a window with a
+#                   token the caller holds (severance's enclave raise): it
+#                   switches workspace, consumes the token, and refuses a
+#                   used, unknown, expired or cross-enclave token, a
+#                   missing view or a malformed request, each with its
+#                   code (stock has no method)
 #   wallpaper-slice per-output slices (hwdp W2): `X Y OUTPUT /abs` draws that
 #                   image over exactly that output, split where it was cut;
 #                   another output falls back to the plain `X Y FILE` line
@@ -1069,6 +1075,104 @@ check_activation() {
   fi
 }
 
+# act_mint <side>: map a creator window on that side, focus it, and mint a
+# token from its surface into $_tok (empty if refused). Its fifo stays open
+# on fd 7 until the caller closes it. Runs in THIS shell (see act_case).
+# After act_target, whose new window would otherwise take the focus.
+act_mint() {
+  _ci=$S/c$_n.in; mkfifo "$_ci"
+  WAYLAND_DISPLAY=$(act_display "$1") XDG_RUNTIME_DIR=$RUN "$T/activate" \
+    token "c$_n" < "$_ci" > "$S/c$_n.out" 2> "$S/c$_n.err" &
+  ACT_PIDS="$ACT_PIDS $!"
+  exec 7> "$_ci"
+  _c=$(wait_view "v['app-id'] == 'c$_n'" | jpy "d['id']")
+  ipc window-rules/focus-view "{\"id\": $_c}" > /dev/null
+  until_true "[ \"\$(focused_app)\" = c$_n ]"
+  sleep 0.2
+  echo surface >&7
+  until_true "grep -q '^token' '$S/c$_n.out'"
+  _tok=$(sed -n 's/^token //p' "$S/c$_n.out")
+}
+
+# act_target <side>: map a window on that side that never uses a token
+# itself; its view id in $_aid, its app-id a$_n.
+act_target() {
+  _n=$((_n + 1)); _ai=$S/a$_n.in; mkfifo "$_ai"
+  WAYLAND_DISPLAY=$(act_display "$1") XDG_RUNTIME_DIR=$RUN "$T/activate" \
+    activate "a$_n" < "$_ai" > "$S/a$_n.out" 2>&1 &
+  ACT_PIDS="$ACT_PIDS $!"
+  exec 8> "$_ai"
+  _aid=$(wait_view "v['app-id'] == 'a$_n'" | jpy "d['id']")
+}
+
+# act_ipc <view id> <token>: xdg-activation/activate-view; prints "ok" or
+# the error's code ("nocode" for an error without one: stock's unknown
+# method), then ":" and the first letter of the focused app
+act_ipc() {
+  _r=$(ipc xdg-activation/activate-view "{\"id\": $1, \"token\": \"$2\"}" \
+    | jpy "d.get('code', 'nocode') if 'error' in d else d.get('result')")
+  sleep 0.3
+  printf '%s:%s' "$_r" "$(focused_app | cut -c1)"
+}
+
+# The token-gated IPC raise (severance's enclave raise). Each case appends
+# one "<reply>:<focused>" word to $_got.
+check_activation_ipc() {
+  _got=
+  # a personal token raises a titan window on a workspace not shown, and
+  # brings it on screen; the same token again is refused: it was consumed
+  act_target titan; act_mint personal
+  _o1=$(jpy "[o['id'] for o in d if o['name'] == 'HEADLESS-1'][0]" \
+    < "$S/outputs.json")
+  ipc vswitch/set-workspace "{\"x\": 0, \"y\": 0, \"output-id\": $_o1}" \
+    > /dev/null
+  ipc window-rules/configure-view "{\"id\": $_aid, \"output_id\": $_o1}" \
+    > /dev/null
+  _o2=$(jpy "[o['id'] for o in d if o['name'] == 'HEADLESS-2'][0]" \
+    < "$S/outputs.json")
+  ipc window-rules/configure-view "{\"id\": $_c, \"output_id\": $_o2}" \
+    > /dev/null
+  ipc vswitch/set-workspace "{\"x\": 1, \"y\": 0, \"output-id\": $_o1}" \
+    > /dev/null
+  ipc window-rules/focus-view "{\"id\": $_c}" > /dev/null
+  until_true "[ \"\$(focused_app)\" = c$_n ]"
+  _got="$_got $(act_ipc "$_aid" "$_tok")"
+  _ws=$(ipc window-rules/output-info "{\"id\": $_o1}" \
+    | jpy "'%d,%d' % (d['workspace']['x'], d['workspace']['y'])")
+  ipc window-rules/focus-view "{\"id\": $_c}" > /dev/null
+  until_true "[ \"\$(focused_app)\" = c$_n ]"
+  _got="$_got $(act_ipc "$_aid" "$_tok")"
+  _got="$_got $(act_ipc "$_aid" "wfm-no-such-token")"
+  # a malformed request is refused with a code too: an uncoded error reads
+  # as "no such method" to severance
+  for _q in '{"token": "t"}' "{\"id\": \"$_aid\", \"token\": \"t\"}"; do
+    _got="$_got $(ipc xdg-activation/activate-view "$_q" \
+      | jpy "d.get('code', 'nocode')")"
+  done
+  exec 7>&- 8>&-
+  # no such view: refused, and the token survives the failure
+  act_target titan; act_mint personal
+  _got="$_got $(act_ipc 4000000 "$_tok") $(act_ipc "$_aid" "$_tok")"
+  exec 7>&- 8>&-
+  # an enclave's token never raises a window outside its instance
+  act_target personal; act_mint titan
+  _got="$_got $(act_ipc "$_aid" "$_tok")"
+  exec 7>&- 8>&-
+  # an expired token is gone: wlroots destroys it on its timer
+  ipc wayfire/set-config-options '{"xdg-activation/timeout": "1"}' \
+    > /dev/null
+  act_target titan; act_mint personal; sleep 1.5
+  _got="$_got $(act_ipc "$_aid" "$_tok")"
+  exec 7>&- 8>&-
+  ipc wayfire/set-config-options '{"xdg-activation/timeout": "30"}' \
+    > /dev/null
+  _want=" ok:a bad-token:c bad-token:c bad-request bad-request"
+  _want="$_want no-view:c ok:a denied:c bad-token:c"
+  [ "$_got|$_ws" = "$_want|0,0" ]
+  check activation-ipc $? "got [$_got] on (${_ws:-?}), want [$_want] on
+    (0,0)"
+}
+
 # Session 2: two scale-1 outputs, for everything else.
 session_main() {
   write_ini "$T/main.ini" "$(printf '%s\n' '[output:HEADLESS-1]' \
@@ -1087,6 +1191,7 @@ session_main() {
     check_xdpw
     check_ipc_identifier
     check_activation
+    check_activation_ipc
   else
     check pixdecor 1 "foot never mapped"; check filters 1 "foot never mapped"
     check enclave-mark 1 "foot never mapped"
@@ -1095,6 +1200,7 @@ session_main() {
     check screen-capture 1 "foot never mapped"
     check ipc-identifier 1 "foot never mapped"
     check activation 1 "foot never mapped"
+    check activation-ipc 1 "foot never mapped"
   fi
   client dialog python3 -I "$HERE/test/live-dialog"; DLG_PID=$!
   check_ipc_guard

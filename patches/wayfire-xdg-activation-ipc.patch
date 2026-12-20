@@ -1,0 +1,98 @@
+diff --git a/plugins/protocols/xdg-activation.cpp b/plugins/protocols/xdg-activation.cpp
+index 86edbed..94bbe8f 100644
+--- a/plugins/protocols/xdg-activation.cpp
++++ b/plugins/protocols/xdg-activation.cpp
+@@ -9,6 +9,9 @@
+ #include <wayfire/window-manager.hpp>
+ #include <wayfire/util.hpp>
+ #include <wayfire/plugins/common/security-context.hpp>
++#include <wayfire/plugins/common/shared-core-data.hpp>
++#include <wayfire/plugins/ipc/ipc-helpers.hpp>
++#include <wayfire/plugins/ipc/ipc-method-repository.hpp>
+ #include <map>
+ #include "config.h"
+ 
+@@ -30,10 +33,12 @@ class wayfire_xdg_activation_protocol_impl : public wf::plugin_interface_t
+ 
+         xdg_activation_request_activate.connect(&xdg_activation->events.request_activate);
+         xdg_activation_new_token.connect(&xdg_activation->events.new_token);
++        ipc_repo->register_method("xdg-activation/activate-view", ipc_activate_view);
+     }
+ 
+     void fini() override
+     {
++        ipc_repo->unregister_method("xdg-activation/activate-view");
+         xdg_activation_request_activate.disconnect();
+         xdg_activation_new_token.disconnect();
+         xdg_activation_token_destroy.disconnect();
+@@ -184,6 +189,70 @@ class wayfire_xdg_activation_protocol_impl : public wf::plugin_interface_t
+         return !creator;
+     }
+ 
++    static wf::json_t activate_error(std::string code, std::string msg)
++    {
++        auto r = wf::ipc::json_error(msg);
++        r["code"] = code;
++        return r;
++    }
++
++    /**
++     * IPC: activate a window with a token the caller holds, for a client that
++     * cannot present it on the window's own connection (a sandbox broker
++     * raising a window inside its enclave). The token must be live in
++     * wlroots (not expired, not consumed) and passes every check the protocol
++     * path applies, the sandbox rule included; it is consumed on success.
++     * Like the protocol, it does not care which client presents the token.
++     * Failures carry a stable "code": bad-request, bad-token, no-view or
++     * denied.
++     */
++    wf::ipc::method_callback ipc_activate_view = [=] (wf::json_t data) -> wf::json_t
++    {
++        // Every refusal carries a code, a malformed request included: a
++        // caller reads an uncoded error as "no such method".
++        if (!data.has_member("id") || !data["id"].is_uint64() ||
++            !data.has_member("token") || !data["token"].is_string())
++        {
++            return activate_error("bad-request", "want {\"id\": <view id>, \"token\": <string>}");
++        }
++
++        uint64_t id = data["id"];
++        std::string name = data["token"];
++        auto token = wlr_xdg_activation_v1_find_token(xdg_activation, name.c_str());
++        if (!token)
++        {
++            return activate_error("bad-token", "no such activation token (expired or used)");
++        }
++
++        if (!token->seat)
++        {
++            return activate_error("bad-token", "activation token was rejected at creation");
++        }
++
++        if (only_last_token && (token != last_token))
++        {
++            return activate_error("bad-token", "activation token is not the latest");
++        }
++
++        auto view     = wf::ipc::find_view_by_id((uint32_t)id);
++        auto toplevel = wf::toplevel_cast(view);
++        if (!toplevel || !view->is_mapped())
++        {
++            return activate_error("no-view", "no mapped toplevel with id=" + std::to_string(id));
++        }
++
++        if (!sandbox_allows(token, view))
++        {
++            return activate_error("denied", "activation across a security context boundary");
++        }
++
++        LOGI("Activating view ", id, " for an IPC client");
++        wlr_xdg_activation_token_v1_destroy(token);
++        wf::get_core().default_wm->focus_request(toplevel);
++        return wf::ipc::json_ok();
++    };
++
++    wf::shared_data::ref_ptr_t<wf::ipc::method_repository_t> ipc_repo;
+     struct wlr_xdg_activation_v1 *xdg_activation;
+     wf::wl_listener_wrapper xdg_activation_request_activate;
+     wf::wl_listener_wrapper xdg_activation_new_token;
