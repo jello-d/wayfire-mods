@@ -19,6 +19,7 @@
 
 #include <functional>
 #include <memory>
+#include <string>
 
 #include <wayfire/config/types.hpp>
 #include <wayfire/geometry.hpp>
@@ -32,9 +33,10 @@ class global_ring_t
     // all_workspaces: false = current workspace (ring), true = every workspace
     // (ring_all). background is the opaque backdrop; gap is the pixel gap
     // between grid cells; anim_ms is the open/close animation duration;
-    // inactive_brightness dims every thumbnail but the selected one.
+    // inactive_brightness dims every thumbnail but the selected one;
+    // hint_keys is the alphabet the thumbnails' hints are made from.
     global_ring_t(bool all_workspaces, wf::color_t background, int gap,
-        int anim_ms, double inactive_brightness);
+        int anim_ms, double inactive_brightness, std::string hint_keys);
     ~global_ring_t();
 
     global_ring_t(const global_ring_t&) = delete;
@@ -75,6 +77,15 @@ class global_ring_t
 
     // The selected window, or nullptr.
     wayfire_toplevel_view selected_view() const;
+
+    // HINTS. Each thumbnail shows the keys that pick it (one, or two when
+    // there are more windows than keys), in grid order. Type one key of a
+    // hint: a finished hint selects its thumbnail and returns its window
+    // (nullptr if none, or not finished yet); a half-typed one shows only
+    // the hints it could still become; a key that continues none starts
+    // over from itself. clear_hint() forgets what was typed.
+    wayfire_toplevel_view type_hint(char c);
+    void clear_hint();
 
   private:
     class impl;

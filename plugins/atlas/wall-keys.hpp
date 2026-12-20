@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <map>
@@ -78,6 +79,59 @@ inline std::optional<uint32_t> wall_keycode(const std::string& s)
     }
 
     return std::nullopt;
+}
+
+// KEY_M -> 'm'; nullopt for a key not in the table.
+inline std::optional<char> key_char(uint32_t code)
+{
+    for (const auto& d : wall_key_defs())
+    {
+        if (d.code == code)
+        {
+            return d.c;
+        }
+    }
+
+    return std::nullopt;
+}
+
+// The ring's hints for n thumbnails (in grid order), from an alphabet of
+// space-separated keys: one key each while n fits, else two each (first
+// key slowest, so the first press narrows to one group). Unknown or
+// repeated keys in the alphabet are LOGE'd and skipped; thumbnails past
+// the alphabet's reach get "".
+inline std::vector<std::string> ring_hints(size_t n, const std::string& keys)
+{
+    std::vector<char> a;
+    std::istringstream in(keys);
+    std::string tok;
+    while (in >> tok)
+    {
+        auto code = wall_keycode(tok);
+        char c = code ? *key_char(*code) : 0;
+        if (!code || (std::find(a.begin(), a.end(), c) != a.end()))
+        {
+            LOGE("atlas: ring_hints: `", tok, "` is unknown or repeated");
+            continue;
+        }
+
+        a.push_back(c);
+    }
+
+    std::vector<std::string> out(n);
+    const size_t k = a.size();
+    for (size_t i = 0; i < n && k; i++)
+    {
+        if (n <= k)
+        {
+            out[i] = std::string(1, a[i]);
+        } else if (i < k * k)
+        {
+            out[i] = std::string{a[i / k], a[i % k]};
+        }
+    }
+
+    return out;
 }
 
 struct wall_key_t

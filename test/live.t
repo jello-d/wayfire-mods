@@ -2631,6 +2631,86 @@ print("%d %d" % (sum(p[0] for p in pts) // len(pts),
   _live_stop
 }
 
+# Ring hints on three windows laid out as the ring's 2-column grid will
+# place them: alpha top-left, delta top-right, beta bottom-left. Grid
+# order (alpha delta beta) is not the order they were created in, so
+# hints dealt in window order fail: a s d by default, aa as sa from the
+# alphabet "a s".
+# A hint's cap is black at 0.65 over a white (or dimmed) thumbnail: grey
+# 50..100, which neither the thumbnails nor the dark floor are. Counted
+# only in each thumbnail's top-left corner (measured: they start near
+# (127,62), (755,61) and (127,412)), since the titles use the same box.
+# Prints the three counts.
+hint_caps() {
+  WAYLAND_DISPLAY=$WLD XDG_RUNTIME_DIR=$RUN grim -t ppm - | python3 -I -c '
+import sys
+d = sys.stdin.buffer.read().split(b"\n", 3)
+w = int(d[1].split()[0]); px = d[3]
+def grey(x, y):
+    p = px[(y * w + x) * 3:(y * w + x) * 3 + 3]
+    return 50 <= p[0] <= 100 and p[0] == p[1] == p[2]
+print(*(sum(grey(x, y) for y in range(y0, y0 + 60) for x in range(x0, x0 + 70))
+        for x0, y0 in ((127, 62), (755, 61), (127, 412))))'
+}
+# caps_shown <counts>: how many of the three corners hold a cap
+caps_shown() {
+  _n=0; for _v in "$@"; do [ "$_v" -gt 500 ] && _n=$((_n + 1)); done
+  echo "$_n"
+}
+session_atlashints() {
+  printf '%s\n' '[core]' \
+    'plugins = ipc ipc-rules stipc vswitch atlas' \
+    'xwayland = false' 'vwidth = 3' 'vheight = 1' '' \
+    '[atlas]' 'anim_duration = 100' '' \
+    '[output:HEADLESS-1]' 'mode = 1280x720@60000' 'position = 0,0' \
+    > "$T/atlashints.ini"
+  start_wayfire "$T/s23" "$T/atlashints.ini" 1
+  _a=$(ring_foot alpha); _b=$(ring_foot beta); _d=$(ring_foot delta)
+  place "$_a" 40 40 400 250; place "$_d" 800 40 400 250
+  place "$_b" 40 420 400 250
+  ipc window-rules/focus-view "{\"id\": $_a}" > /dev/null
+  ipc stipc/move_cursor '{"x": 1270, "y": 710}' > /dev/null; sleep 0.5
+
+  ipc atlas/ring '{}' > /dev/null; sleep 0.5; _on=$(hint_caps)
+  ring_key KEY_ESC; sleep 0.4
+  ipc wayfire/set-config-options '{"atlas/ring_hints": ""}' > /dev/null
+  ipc atlas/ring '{}' > /dev/null; sleep 0.5; _off=$(hint_caps)
+  ring_key KEY_ESC; sleep 0.4
+  [ "$(caps_shown $_on)|$(caps_shown $_off)" = "3|0" ]
+  check ring-hint-caps $? "cap px per corner with hints [$_on] (want all
+    >500), with ring_hints empty [$_off] (want none)"
+
+  ipc wayfire/set-config-options \
+    '{"atlas/ring_hints": "a s d f g h j k l"}' > /dev/null
+  ipc atlas/ring '{}' > /dev/null; sleep 0.5
+  ring_key KEY_D; sleep 0.4; _p1=$(focused_app)
+  [ "$_p1" = beta ]
+  check ring-hint-pick $? "D focused $_p1 (want beta, the third in grid
+    order)"
+
+  # Two keys each: S narrows to sa (one cap left, nothing picked yet), A
+  # picks beta. A key that continues nothing starts over: S Z A S is as,
+  # delta, and S S A is sa, beta (the second S begins a hint of its own).
+  ipc wayfire/set-config-options '{"atlas/ring_hints": "a s"}' > /dev/null
+  ipc window-rules/focus-view "{\"id\": $_a}" > /dev/null; sleep 0.3
+  ipc atlas/ring '{}' > /dev/null; sleep 0.5; _c3=$(hint_caps)
+  ring_key KEY_S; _c1=$(hint_caps); _mid=$(focused_app)
+  ring_key KEY_A; sleep 0.4; _p2=$(focused_app)
+  ipc atlas/ring '{}' > /dev/null; sleep 0.5
+  ring_key KEY_S; ring_key KEY_Z; ring_key KEY_A; ring_key KEY_S
+  sleep 0.4; _p3=$(focused_app)
+  ipc atlas/ring '{}' > /dev/null; sleep 0.5
+  ring_key KEY_S; ring_key KEY_S; ring_key KEY_A; sleep 0.4
+  _p4=$(focused_app)
+  [ "$(caps_shown $_c3)|$(caps_shown $_c1)" = "3|1" ] &&
+    [ "$_mid|$_p2|$_p3|$_p4" = "alpha|beta|delta|beta" ]
+  check ring-hint-two $? "caps [$_c3] then after S [$_c1] (want one left),
+    focus after S [$_mid] (want alpha, not yet picked), after A [$_p2]
+    (want beta), S Z A S [$_p3] (want delta), S S A [$_p4] (want beta)"
+  alive || died ring-hint-two
+  _live_stop
+}
+
 write_fixtures
 session_scale
 session_main
@@ -2655,5 +2735,6 @@ session_edgedesk
 session_atlaswall
 session_atlasring
 session_atlaskeys
+session_atlashints
 [ "$FAILS" = 0 ] || fail "$FAILS live check(s) failed against $P"
 pass "$CHECKS checks against $P"

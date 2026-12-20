@@ -103,6 +103,15 @@
                 </entry>
             </option>
 
+            <option name="ring_hints" type="string">
+                <_short>Ring hints</_short>
+                <_long>Keys the ring's hints are made from, in order: each
+                thumbnail (row-major) shows the key that picks it, or two
+                keys each when there are more windows than keys. Empty gives
+                no hints.</_long>
+                <default>a s d f g h j k l q w e r t y u i o p z x c v b n m</default>
+            </option>
+
             <option name="wall_keys_default" type="string">
                 <_short>Default wall keys</_short>
                 <_long>Keys handed out in order, row-major, to every workspace

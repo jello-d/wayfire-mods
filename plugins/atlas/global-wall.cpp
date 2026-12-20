@@ -2,6 +2,7 @@
 // plugins/common/workspace-wall.cpp @ 746bc7e (v0.10.1).
 
 #include "global-wall.hpp"
+#include "keycap.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -535,24 +536,13 @@ class wall_render_instance_t : public wf::scene::render_instance_t
         for (auto& b : self->badges)
         {
             auto tex = b->text.get_texture();
-            auto px  = b->text.get_size();
-            if (!tex || (px.width <= 0) || (px.height <= 0))
+            auto g   = keycap_rect(b->text, b->scale, wf::scale_box(A, B,
+                self->cell_rect(b->cell.x, b->cell.y)));
+            if (tex && (g.width > 0))
             {
-                continue;
+                data.pass->add_texture(tex, data.target, g, data.damage,
+                    (float)t);
             }
-
-            auto cr = wf::scale_box(A, B,
-                self->cell_rect(b->cell.x, b->cell.y));
-            const double w = std::round(px.width / b->scale);
-            const double h = std::round(px.height / b->scale);
-            const double m = 10;
-            if ((w + 2 * m > cr.width) || (h + 2 * m > cr.height))
-            {
-                continue;
-            }
-
-            wf::geometry_t g{std::round(cr.x + m), std::round(cr.y + m), w, h};
-            data.pass->add_texture(tex, data.target, g, data.damage, (float)t);
         }
 
         // Selection: every OTHER cell takes a black wash down to
@@ -713,12 +703,7 @@ void global_wall_t::set_keys(
         return;
     }
 
-    float sc = 1;
-    for (auto *wo : wf::get_core().output_layout->get_outputs())
-    {
-        sc = std::max(sc, (float)wo->handle->scale);
-    }
-
+    const float sc = max_output_scale();
     wn->badges.clear();
     for (const auto& [cell, label] : keys)
     {
@@ -731,10 +716,7 @@ void global_wall_t::set_keys(
         auto b = std::make_unique<wall_node_t::badge_t>();
         b->cell  = cell;
         b->scale = sc;
-        wf::cairo_text_t::params par(20, wf::color_t{0, 0, 0, 0.65},
-            wf::color_t{1, 1, 1, 1}, sc);
-        par.exact_size = true;   // the texture IS the badge, not a 400x100
-        b->text.render_text(" " + label + " ", par);
+        render_keycap(b->text, label, sc);
         wn->badges.push_back(std::move(b));
     }
 

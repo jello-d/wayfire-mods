@@ -18,7 +18,8 @@
 // window that was focused when the wall opened. RING and RING_ALL lay the
 // current (or every) workspace's windows out as thumbnails across all
 // outputs, titled, one selected (the pointer and the arrow keys move it);
-// a click or Enter focuses that window, crossing to its workspace from
+// each carries a hint, the key or two that pick it at once; a click,
+// Enter or a hint focuses that window, crossing to its workspace from
 // ring_all, and Escape leaves focus alone.
 // SWITCH and SWITCH_ALL are the cross-output alt+tab (Tab cycles, releasing
 // the modifier commits). Teardown stays the design's highest-risk item: a
@@ -201,6 +202,7 @@ class atlas_t : public wf::plugin_interface_t,
         "atlas/wall_keys"};
     wf::option_wrapper_t<std::string> wall_keys_default{
         "atlas/wall_keys_default"};
+    wf::option_wrapper_t<std::string> ring_hints{"atlas/ring_hints"};
 
     wf::ipc_activator_t bind_wall{"atlas/wall"};
     wf::ipc_activator_t bind_ring{"atlas/ring"};
@@ -628,7 +630,7 @@ class atlas_t : public wf::plugin_interface_t,
             ring = std::make_unique<atlas::global_ring_t>(
                 mode == atlas_mode_t::ring_all, (wf::color_t)background,
                 (int)gap_size, (int)anim_duration,
-                (double)inactive_brightness);
+                (double)inactive_brightness, (std::string)ring_hints);
             if (!ring->start())
             {
                 ring.reset();
@@ -769,7 +771,19 @@ class atlas_t : public wf::plugin_interface_t,
 
             break;
 
+          case KEY_BACKSPACE:
+            ring->clear_hint();
+            break;
+
           default:
+            if (auto c = atlas::key_char(key))
+            {
+                if (auto v = ring->type_hint(*c))
+                {
+                    commit_ring(v);
+                }
+            }
+
             break;
         }
     }

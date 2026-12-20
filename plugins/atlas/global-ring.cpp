@@ -8,6 +8,8 @@
 
 #include "global-ring.hpp"
 #include "atlas-anim.hpp"
+#include "keycap.hpp"
+#include "wall-keys.hpp"
 #include "../global-wset.hpp"
 
 #include <algorithm>
@@ -391,6 +393,9 @@ struct slot_t
     size_t cell = 0;            // grid cell index, row-major
     wf::cairo_text_t title;     // the window's title, drawn on its thumbnail
     float title_scale = 1;      // the scale the title was rendered at
+    std::string hint;           // the keys that pick it ("" = none)
+    wf::cairo_text_t hint_text; // its keycap, top-left on the thumbnail
+    float hint_scale = 1;
 
     wayfire_toplevel_view view() const
     {
@@ -407,6 +412,7 @@ class ring_node_t : public wf::scene::node_t
     std::vector<slot_t> slots;
     int cols = 1;     // grid columns, for arrow-key moves
     int sel  = -1;    // selected slot index, -1 = none
+    std::string typed;   // a hint's keys typed so far; only matches show
 
     // The current workspace's wallpaper, drawn behind the thumbnails so the
     // overview reads as a reshuffle on the real desktop, not a switch to black.
@@ -599,6 +605,18 @@ class ring_render_instance_t : public wf::scene::render_instance_t
         slot_t& sl, wf::geometry_t cur, bool selected, double t)
     {
         const float a = (float)t;
+        // The hint, under the wash so it dims with its thumbnail; while a
+        // hint is half typed only the ones it could still become show.
+        if (!sl.hint.empty() && (sl.hint.rfind(self->typed, 0) == 0))
+        {
+            auto htex = sl.hint_text.get_texture();
+            auto hg   = keycap_rect(sl.hint_text, sl.hint_scale, cur);
+            if (htex && (hg.width > 0))
+            {
+                data.pass->add_texture(htex, data.target, hg, data.damage, a);
+            }
+        }
+
         if (!selected && (self->inactive_brightness < 1.0))
         {
             float d = (float)(1.0 - self->inactive_brightness) * a;
@@ -660,12 +678,15 @@ class global_ring_t::impl
     wf::color_t background;
     int gap;
     double inactive_brightness;
+    std::string hint_keys;
     anim_driver_t driver;
     std::shared_ptr<ring_node_t> node;
 
-    impl(bool all, wf::color_t bg, int g, int ms, double ib) :
+    impl(bool all, wf::color_t bg, int g, int ms, double ib,
+        std::string hk) :
         all_ws(all), background(bg), gap(std::max(0, g)),
-        inactive_brightness(std::clamp(ib, 0.0, 1.0)), driver(ms)
+        inactive_brightness(std::clamp(ib, 0.0, 1.0)),
+        hint_keys(std::move(hk)), driver(ms)
     {}
 
     ~impl()
@@ -725,9 +746,25 @@ class global_ring_t::impl
         auto focused = wf::toplevel_cast(
             wf::get_core().seat->get_active_view());
         const float ts = title_scale();
+        // Hints follow the grid (row-major), not the window list, so they
+        // read in order across the screen.
+        auto hints = ring_hints(s.size(), hint_keys);
         for (size_t k = 0; k < s.size(); k++)
         {
             s[k].cell = assign[k];
+            if (s[k].cell < hints.size() && !hints[s[k].cell].empty())
+            {
+                s[k].hint = hints[s[k].cell];
+                std::string label = s[k].hint;
+                for (auto& ch : label)
+                {
+                    ch = (char)std::toupper((unsigned char)ch);
+                }
+
+                render_keycap(s[k].hint_text, label, ts);
+                s[k].hint_scale = ts;
+            }
+
             s[k].box  = fit_in(s[k].src.width, s[k].src.height,
                 cells[assign[k]]);
             render_title(s[k], views[k].view, ts);
@@ -760,13 +797,7 @@ class global_ring_t::impl
     // crisp on the densest output (the overlay spans them all).
     static float title_scale()
     {
-        float sc = 1;
-        for (auto *wo : wf::get_core().output_layout->get_outputs())
-        {
-            sc = std::max(sc, (float)wo->handle->scale);
-        }
-
-        return sc;
+        return max_output_scale();
     }
 
     static void render_title(slot_t& sl, wayfire_toplevel_view v, float sc)
@@ -831,6 +862,63 @@ class global_ring_t::impl
         node->select(slot_in_cell((size_t)to));
     }
 
+    // One key of a hint. Completing one selects its thumbnail and returns
+    // its window (nullptr if it closed); a key that continues no hint
+    // starts over from itself, so a stray key costs nothing.
+    wayfire_toplevel_view type_hint(char c)
+    {
+        if (!node)
+        {
+            return nullptr;
+        }
+
+        for (int pass = 0; pass < 2; pass++)
+        {
+            std::string t = (pass == 0) ? node->typed + c : std::string(1, c);
+            bool prefix = false;
+            for (size_t k = 0; k < node->slots.size(); k++)
+            {
+                const auto& h = node->slots[k].hint;
+                if (h == t)
+                {
+                    node->typed.clear();
+                    node->select((int)k);
+                    damage();
+                    return node->slots[k].view();
+                }
+
+                prefix |= !h.empty() && (h.rfind(t, 0) == 0);
+            }
+
+            if (prefix)
+            {
+                node->typed = t;
+                damage();
+                return nullptr;
+            }
+        }
+
+        clear_hint();
+        return nullptr;
+    }
+
+    void clear_hint()
+    {
+        if (node && !node->typed.empty())
+        {
+            node->typed.clear();
+            damage();
+        }
+    }
+
+    static void damage()
+    {
+        for (auto *wo : wf::get_core().output_layout->get_outputs())
+        {
+            wo->render->damage_whole();
+        }
+    }
+
     void animate_out(std::function<void()> cb)
     {
         if (!node)
@@ -858,9 +946,9 @@ class global_ring_t::impl
 };
 
 global_ring_t::global_ring_t(bool all_workspaces, wf::color_t background,
-    int gap, int anim_ms, double inactive_brightness) :
+    int gap, int anim_ms, double inactive_brightness, std::string hint_keys) :
     priv(std::make_unique<impl>(all_workspaces, background, gap, anim_ms,
-        inactive_brightness))
+        inactive_brightness, std::move(hint_keys)))
 {}
 
 global_ring_t::~global_ring_t() = default;
@@ -901,6 +989,16 @@ wayfire_toplevel_view global_ring_t::view_at(wf::pointf_t p) const
 
     int k = priv->node->slot_at(p);
     return (k >= 0) ? priv->node->slots[k].view() : nullptr;
+}
+
+wayfire_toplevel_view global_ring_t::type_hint(char c)
+{
+    return priv->type_hint(c);
+}
+
+void global_ring_t::clear_hint()
+{
+    priv->clear_hint();
 }
 
 void global_ring_t::move_selection(int dx, int dy)
