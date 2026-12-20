@@ -2547,7 +2547,7 @@ session_atlaskeys() {
     0,0, it opened), asked twice mid-slide, then 1: [$_s2] (want 2,0)"
 
   # Tab goes back: on (2,0), come from (0,0), the wall marks (0,0) with a
-  # TAB cap beside its own key (none beside the current cell's), and Tab
+  # <Tab> cap beside its own key (none beside the current cell's), and Tab
   # flips (0,0), (2,0), (0,0).
   ipc atlas/wall '{}' > /dev/null; sleep 0.6; key_shot tab
   _tc=$(key_badge "$S/tab.ppm" 0,0,55 2,0,55)
