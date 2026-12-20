@@ -38,7 +38,9 @@ namespace atlas
 class global_wall_t
 {
   public:
-    global_wall_t(int gap_size, wf::color_t background, int anim_ms);
+    // inactive_brightness dims every cell but the selected one (1 = none).
+    global_wall_t(int gap_size, wf::color_t background, int anim_ms,
+        double inactive_brightness = 1.0);
     ~global_wall_t();
 
     global_wall_t(const global_wall_t&) = delete;
@@ -71,8 +73,9 @@ class global_wall_t
     std::optional<std::pair<wf::output_t*, wf::point_t>>
     drop_target(wf::pointf_t global) const;
 
-    // Mark a cell as the keyboard selection (a distinct wash over the whole
-    // cell), or nullopt to clear.
+    // Mark a cell as the selection (the pointer and the arrow keys move it):
+    // it stays lit while every other cell dims to inactive_brightness, as
+    // the ring does. nullopt lights every cell.
     void set_selection(std::optional<wf::point_t> cell);
 
     // Tint the grabbed view blue, "this is the window a drag will move", or
@@ -96,6 +99,7 @@ class global_wall_t
     wf::color_t background;
     int anim_ms;
     anim_driver_t driver;               // open/close zoom
+    double inactive_brightness;
     std::unique_ptr<anim_driver_t> preview;   // drag-preview tween pump
 };
 }

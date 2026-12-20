@@ -2261,21 +2261,44 @@ session_atlaswall() {
   sleep 1
   ipc atlas/wall '{}' > /dev/null; sleep 1
   WAYLAND_DISPLAY=$WLD XDG_RUNTIME_DIR=$RUN grim -t ppm "$S/wall.ppm"
+  # The wall opens on cell (0,0) selected, so (1,1) (100,90,200) is dimmed
+  # to inactive_brightness 0.7, about (70,63,140), and (0,0) (40,40,200)
+  # is lit. Prints (1,1)'s size, aspect verdict and centre, then (0,0)'s
+  # centre: "WxH ok cx cy hx hy".
   _box=$(python3 -I -c 'import sys
 d = open(sys.argv[1], "rb").read().split(b"\n", 3)
 w, h = map(int, d[1].split()); px = d[3]
-xs, ys = [], []
-for y in range(h):
-    row = px[y * w * 3:(y + 1) * w * 3]
-    for x in range(w):
-        if row[x * 3:x * 3 + 3] == bytes((100, 90, 200)):
-            xs.append(x); ys.append(y)
-if not xs:
-    print("none 0"); sys.exit()
+def find(c, tol):
+    xs, ys = [], []
+    for y in range(h):
+        for x in range(w):
+            p = px[(y * w + x) * 3:(y * w + x) * 3 + 3]
+            if all(abs(p[k] - c[k]) <= tol for k in range(3)):
+                xs.append(x); ys.append(y)
+    return xs, ys
+xs, ys = find((70, 63, 140), 2)
+hx, hy = find((40, 40, 200), 0)
+if not xs or not hx:
+    print("none 0 0 0 0 0"); sys.exit()
 cw, ch = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
 ok = abs(cw / ch - w / h) <= 0.02 * w / h
-print("%dx%d %d" % (cw, ch, ok))' "$S/wall.ppm")
+print("%dx%d %d %d %d %d %d" % (cw, ch, ok, (min(xs) + max(xs)) // 2,
+      (min(ys) + max(ys)) // 2, (min(hx) + max(hx)) // 2,
+      (min(hy) + max(hy)) // 2))' "$S/wall.ppm")
+  set -- $_box
   _side=$(pixel 50 300)
+  [ "$2" = 1 ] && [ "$_side" = "25 25 25" ]
+  check atlas-aspect $? "cell (1,1) drawn $1 (want 16:9 within 2%), side
+    strip [$_side] (want the backdrop 25 25 25)"
+  ipc stipc/move_cursor "{\"x\": $3, \"y\": $4}" > /dev/null; sleep 0.3
+  _lit=$(pixel "$3" "$4"); _dim=$(pixel "$5" "$6")
+  python3 -I -c 'import sys
+l, d = [list(map(int, a.split())) for a in sys.argv[1:3]]
+sys.exit(0 if l == [100, 90, 200] and
+         all(abs(a - b) <= 2 for a, b in zip(d, (28, 28, 140))) else 1)' \
+    "$_lit" "$_dim"
+  check atlas-hover $? "hovering cell (1,1) lit it [$_lit] (want 100 90
+    200) and dimmed the start cell (0,0) [$_dim] (want 28 28 140, +-2)"
   ipc stipc/move_cursor '{"x": 450, "y": 632}' > /dev/null; sleep 0.2
   ipc stipc/feed_button '{"combo": "BTN_LEFT", "mode": "press"}' > /dev/null
   ipc stipc/feed_button '{"combo": "BTN_LEFT", "mode": "release"}' \
@@ -2283,10 +2306,8 @@ print("%dx%d %d" % (cw, ch, ok))' "$S/wall.ppm")
   sleep 0.5
   _ws=$(ipc window-rules/list-outputs \
     | jpy "'%d,%d' % (d[0]['workspace']['x'], d[0]['workspace']['y'])")
-  [ "${_box##* }" = 1 ] && [ "$_side" = "25 25 25" ] && [ "$_ws" = "0,3" ]
-  check atlas-aspect $? "cell (1,1) drawn ${_box% *} (want 16:9 within
-    2%), side strip [$_side] (want the backdrop 25 25 25), a click on
-    cell (0,3) went to $_ws"
+  [ "$_ws" = "0,3" ]
+  check atlas-click $? "a click on cell (0,3) went to $_ws"
   alive || died atlas-aspect
   _live_stop
 }

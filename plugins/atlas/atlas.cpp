@@ -10,9 +10,10 @@
 // safe), lifts limit_region behind an RAII guard, and tears all of that down on
 // deactivate, on cancel (desktop lock), and on unload.
 //
-// MODES, as built: WALL is the global workspace grid, interactive (click a
-// cell to go there, arrows and Enter, drag a window to another workspace),
-// letterboxed to keep each workspace's aspect. RING and RING_ALL lay the
+// MODES, as built: WALL is the global workspace grid, interactive (the
+// pointer or the arrow keys select a cell, the rest dim; a click or Enter
+// goes there; drag a window to another workspace), letterboxed to keep
+// each workspace's aspect. RING and RING_ALL lay the
 // current (or every) workspace's windows out as thumbnails across all
 // outputs, titled, one selected (the pointer and the arrow keys move it);
 // a click or Enter focuses that window, crossing to its workspace from
@@ -361,8 +362,29 @@ class atlas_t : public wf::plugin_interface_t,
             return;
         }
 
-        if (!active || (current != atlas_mode_t::wall) || !wall_btn_down)
+        if (!active || (current != atlas_mode_t::wall) || !wall)
         {
+            return;
+        }
+
+        // Hover selects, as in the ring: the cell under the pointer is lit,
+        // the rest dim, and Enter or a click goes there. Between cells the
+        // selection stays put. A held button is a press or a drag, whose
+        // cue is the blue preview, so it leaves the selection alone.
+        if (!wall_btn_down)
+        {
+            if (wall->closing())
+            {
+                return;
+            }
+
+            auto cell = wall->cell_at(wf::get_core().get_cursor_position());
+            if (cell && (*cell != wall_sel))
+            {
+                wall_sel = *cell;
+                wall->set_selection(wall_sel);
+            }
+
             return;
         }
 
@@ -538,7 +560,8 @@ class atlas_t : public wf::plugin_interface_t,
             // wall renders at the scene root, so it spans outputs without any
             // lift: just insert the node.
             wall = std::make_unique<atlas::global_wall_t>((int)gap_size,
-                (wf::color_t)background, (int)anim_duration);
+                (wf::color_t)background, (int)anim_duration,
+                (double)inactive_brightness);
             wall->start();
             wall_sel = wall_current_ws();
             wall->set_selection(wall_sel);

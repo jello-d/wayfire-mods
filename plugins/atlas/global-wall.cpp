@@ -98,6 +98,12 @@ class wall_node_t : public wf::scene::node_t
     // 1 = the full grid. `cur` is the workspace the zoom pivots on.
     const anim_driver_t *driver = nullptr;
     wf::point_t cur{0, 0};
+    double inactive_brightness = 1.0;
+
+    bool dims() const
+    {
+        return selection && (inactive_brightness < 1.0);
+    }
 
     wall_node_t(int gap, wf::color_t bg) :
         node_t(false), gap_size(gap), background(bg)
@@ -456,10 +462,11 @@ class wall_render_instance_t : public wf::scene::render_instance_t
         // active overlay's whole screen rect into the damage so every rendered
         // buffer gets a complete copy. (Costs nothing when the wall is idle: no
         // frame, no forced damage.)
-        if (self->selection)
+        // The dim washes cover every cell but the selected one, so with
+        // dimming on that is the whole grid.
+        if (self->dims())
         {
-            damage |= self->screen_rect(self->cell_rect(
-                self->selection->x, self->selection->y));
+            damage |= self->get_bounding_box();
         }
 
         if (auto pr = self->preview_rect())
@@ -509,24 +516,36 @@ class wall_render_instance_t : public wf::scene::render_instance_t
             }
         }
 
-        // Keyboard selection: a WHISPER of green over the whole selected cell.
-        // The zoom animation already says which workspace is which, so this is
-        // ~10% alpha, not a slab: enough to locate the cursor, not enough to
-        // shimmer over the live workspace under it. add_rect wants premult
-        // colour, so green (0.2, 0.85, 0.35) at 0.1 alpha is those times 0.1.
-        if (self->selection)
+        // Selection: every OTHER cell takes a black wash down to
+        // inactive_brightness, the ring's cue, so the selected workspace
+        // reads bold. It fades in with the zoom (t), so the open starts from
+        // the plain desktop. add_rect wants premultiplied colour; black at
+        // alpha a is (0, 0, 0, a).
+        if (self->dims())
         {
-            auto box = self->cell_rect(
-                self->selection->x, self->selection->y);
-            data.pass->add_rect({0.02, 0.085, 0.035, 0.1}, data.target,
-                wf::scale_box(A, B, box), data.damage);
+            const float a = (float)((1.0 - self->inactive_brightness) * t);
+            for (int i = 0; i < self->grid_w; i++)
+            {
+                for (int j = 0; j < self->grid_h; j++)
+                {
+                    if ((i == self->selection->x) &&
+                        (j == self->selection->y))
+                    {
+                        continue;
+                    }
+
+                    data.pass->add_rect({0, 0, 0, a}, data.target,
+                        wf::scale_box(A, B, self->cell_rect(i, j)),
+                        data.damage);
+                }
+            }
         }
 
         // Drag preview: a solid 40% blue over the grabbed window (premultiplied
         // blue (0.2, 0.4, 1.0) at 0.4), at its own position within whichever
         // workspace is the current target, tweened between cells. Drawn last so
         // it reads on top. This is the WHOLE drag cue: the target workspace
-        // is NOT washed green; only home keeps its selection tint.
+        // is not lit; the selection stays where the press left it.
         if (auto pr = self->preview_rect())
         {
             data.pass->add_rect({0.08, 0.16, 0.4, 0.4}, data.target,
@@ -568,8 +587,10 @@ void wall_node_t::gen_render_instances(
 }
 } // namespace
 
-global_wall_t::global_wall_t(int gap, wf::color_t bg, int anim_ms) :
-    gap_size(gap), background(bg), anim_ms(anim_ms), driver(anim_ms)
+global_wall_t::global_wall_t(int gap, wf::color_t bg, int anim_ms,
+    double ib) :
+    gap_size(gap), background(bg), anim_ms(anim_ms), driver(anim_ms),
+    inactive_brightness(std::clamp(ib, 0.0, 1.0))
 {}
 
 global_wall_t::~global_wall_t()
@@ -586,6 +607,7 @@ void global_wall_t::start()
 
     auto wn = std::make_shared<wall_node_t>(gap_size, background);
     wn->driver = &driver;
+    wn->inactive_brightness = inactive_brightness;
     node = wn;
     wf::scene::add_front(wf::get_core().scene(), node);
     driver.open();   // t 0 -> 1: current workspace zooms out to the grid
