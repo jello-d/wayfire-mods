@@ -12,7 +12,8 @@
 //
 // MODES, as built: WALL is the global workspace grid, interactive (the
 // pointer or the arrow keys select a cell, the rest dim; a click or Enter
-// goes there; drag a window to another workspace), letterboxed to keep
+// goes there; Tab and Shift-Tab step in reading order; drag a window to
+// another workspace), letterboxed to keep
 // each workspace's aspect. A cell with a key (wall-keys.hpp) shows it as a
 // badge, and that one key goes straight there; Shift with it brings the
 // window that was focused when the wall opened. RING and RING_ALL lay the
@@ -21,9 +22,11 @@
 // each carries a hint, the key or two that pick it at once; a click,
 // Enter or a hint focuses that window, crossing to its workspace from
 // ring_all, and Escape leaves focus alone.
-// SWITCH and SWITCH_ALL are the cross-output alt+tab (Tab cycles, releasing
-// the modifier commits). Teardown stays the design's highest-risk item: a
-// lifted limit_region that never restores, with no way out, wedges the
+// Opened by a binding with a modifier held, a keyboard move in the wall or ring
+// makes releasing that modifier commit the selection (a tap still leaves it
+// open). SWITCH and SWITCH_ALL are the cross-output alt+tab (Tab cycles,
+// releasing the modifier commits). Teardown stays the design's highest-risk
+// item: a lifted limit_region that never restores, with no way out, wedges the
 // session (it did once, before the grab existed: hence Escape lands with the
 // lift), so transformers are torn down by re-querying LIVE views, never a
 // stored observer_ptr a mid-overview unmap would dangle.
@@ -216,6 +219,15 @@ class atlas_t : public wf::plugin_interface_t,
         grab.capabilities = wf::CAPABILITY_MANAGE_COMPOSITOR;
         grab.cancel = [this] () { deactivate(); };
         wall_keys.set_callback([this] () { apply_wall_keys(); });
+        idle_open.set_callback([this] ()
+        {
+            auto m = pending_mode;
+            pending_mode.reset();
+            if (m && !active)
+            {
+                activate(*m);
+            }
+        });
         wall_keys_default.set_callback([this] () { apply_wall_keys(); });
 
         bind_wall.set_handler([this] (wf::output_t*, wayfire_view)
@@ -244,6 +256,7 @@ class atlas_t : public wf::plugin_interface_t,
 
     void fini() override
     {
+        forget_pending();
         deactivate();
     }
 
@@ -262,6 +275,7 @@ class atlas_t : public wf::plugin_interface_t,
 
         if (ev.state != WLR_KEY_PRESSED)
         {
+            handle_hold_release(ev.keycode);
             return;
         }
 
@@ -287,10 +301,16 @@ class atlas_t : public wf::plugin_interface_t,
         auto grid = wall_grid();
         switch (ev.keycode)
         {
-          case KEY_LEFT:  move_sel(-1, 0, grid); break;
-          case KEY_RIGHT: move_sel(1, 0, grid);  break;
-          case KEY_UP:    move_sel(0, -1, grid); break;
-          case KEY_DOWN:  move_sel(0, 1, grid);  break;
+          case KEY_LEFT:  move_sel(-1, 0, grid); held_nav(); break;
+          case KEY_RIGHT: move_sel(1, 0, grid);  held_nav(); break;
+          case KEY_UP:    move_sel(0, -1, grid); held_nav(); break;
+          case KEY_DOWN:  move_sel(0, 1, grid);  held_nav(); break;
+
+          case KEY_TAB:
+            step_sel((wf::get_core().seat->get_keyboard_modifiers() &
+                WLR_MODIFIER_SHIFT) ? -1 : 1, grid);
+            held_nav();
+            break;
 
           case KEY_ENTER:
           case KEY_KPENTER:
@@ -557,6 +577,12 @@ class atlas_t : public wf::plugin_interface_t,
 
     bool toggle(atlas_mode_t mode)
     {
+        if (pending_mode)
+        {
+            forget_pending();   // pressed again while waiting: never mind
+            return true;
+        }
+
         if (active)
         {
             exit_mode();
@@ -564,6 +590,68 @@ class atlas_t : public wf::plugin_interface_t,
         }
 
         return activate(mode);
+    }
+
+    // A WORKSPACE SLIDE holds the output (vswitch), which would refuse the
+    // open: a keypress right after a switch did nothing at all. Open as
+    // soon as the slide ends instead, polling every 20ms for up to 1s;
+    // anything else holding an output still refuses at once, and a slide
+    // that outlasts the wait is logged.
+    static constexpr int SLIDE_POLL_MS = 20;
+    static constexpr int SLIDE_WAIT_MS = 1000;
+    wf::wl_timer<true> slide_poll;
+    wf::wl_idle_call idle_open;   // the open itself, outside the timer
+    std::optional<atlas_mode_t> pending_mode;
+    int pending_waited = 0;
+
+    static bool sliding()
+    {
+        for (auto *wo : wf::get_core().output_layout->get_outputs())
+        {
+            if (wo->is_plugin_active("vswitch"))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    void forget_pending()
+    {
+        slide_poll.disconnect();
+        idle_open.disconnect();
+        pending_mode.reset();
+    }
+
+    void open_after_slide(atlas_mode_t mode)
+    {
+        pending_mode = mode;
+        if (slide_poll.is_connected())
+        {
+            return;
+        }
+
+        pending_waited = 0;
+        slide_poll.set_timeout(SLIDE_POLL_MS, [this] ()
+        {
+            pending_waited += SLIDE_POLL_MS;
+            if (!sliding())
+            {
+                idle_open.run_once();
+                return false;
+            }
+
+            if (pending_waited < SLIDE_WAIT_MS)
+            {
+                return true;
+            }
+
+            LOGI("ATLAS: a workspace slide outlasted ", SLIDE_WAIT_MS,
+                "ms; not opening");
+            pending_mode.reset();
+            return false;
+        });
     }
 
     // atlas is global: every output or none. Pre-check so a busy output
@@ -585,6 +673,18 @@ class atlas_t : public wf::plugin_interface_t,
         {
             if (!wo->can_activate_plugin(&grab))
             {
+                if (sliding())
+                {
+                    if ((bool)debug_log)
+                    {
+                        LOGI("ATLAS: ", wo->handle->name, " sliding; opening "
+                            "when it lands");
+                    }
+
+                    open_after_slide(mode);
+                    return true;
+                }
+
                 if ((bool)debug_log)
                 {
                     LOGI("ATLAS: ", wo->handle->name, " busy; not activating");
@@ -637,6 +737,8 @@ class atlas_t : public wf::plugin_interface_t,
                 unwind_activation();   // no windows: release grab + activation
                 return false;
             }
+
+            start_hold();
         }
         else if (mode == atlas_mode_t::wall)
         {
@@ -648,6 +750,7 @@ class atlas_t : public wf::plugin_interface_t,
             wall->start();
             apply_wall_keys();
             select_cell(wall_current_ws());
+            start_hold();
         }
         else   // switch_ / switch_all
         {
@@ -687,6 +790,7 @@ class atlas_t : public wf::plugin_interface_t,
         wall_btn_down = false;
         wall_dragging = false;
         drag_view     = nullptr;
+        hold_mods     = 0;
         if (wall)
         {
             peek({});   // a click's switch, a cancel: the labels end too
@@ -757,10 +861,10 @@ class atlas_t : public wf::plugin_interface_t,
 
         switch (key)
         {
-          case KEY_LEFT:  ring->move_selection(-1, 0); break;
-          case KEY_RIGHT: ring->move_selection(1, 0);  break;
-          case KEY_UP:    ring->move_selection(0, -1); break;
-          case KEY_DOWN:  ring->move_selection(0, 1);  break;
+          case KEY_LEFT:  ring->move_selection(-1, 0); held_nav(); break;
+          case KEY_RIGHT: ring->move_selection(1, 0);  held_nav(); break;
+          case KEY_UP:    ring->move_selection(0, -1); held_nav(); break;
+          case KEY_DOWN:  ring->move_selection(0, 1);  held_nav(); break;
 
           case KEY_ENTER:
           case KEY_KPENTER:
@@ -935,6 +1039,61 @@ class atlas_t : public wf::plugin_interface_t,
         auto *o = wf::get_core().seat->get_active_output();
         return (o && o->wset()) ? o->wset()->get_current_workspace()
                                 : wf::point_t{0, 0};
+    }
+
+    // Tab and Shift-Tab: the next or previous cell in reading order,
+    // wrapping at either end.
+    void step_sel(int d, wf::dimensions_t grid)
+    {
+        const int n = grid.width * grid.height;
+        const int i = ((wall_sel.y * grid.width + wall_sel.x + d) % n + n) % n;
+        select_cell({i % grid.width, i / grid.width});
+    }
+
+    // HOLD AND RELEASE: opened by a binding with a modifier held, moving
+    // the selection by keyboard while still holding it makes releasing it
+    // commit, as the switcher does. A tap (release with no move) leaves
+    // the wall or ring open as before; the first release ends the hold.
+    uint32_t hold_mods = 0;   // modifiers held at open, until one goes up
+    bool hold_moved = false;
+
+    void start_hold()
+    {
+        hold_mods  = wf::get_core().seat->get_keyboard_modifiers();
+        hold_moved = false;
+    }
+
+    void held_nav()
+    {
+        hold_moved = hold_moved || (hold_mods != 0);
+    }
+
+    void handle_hold_release(uint32_t keycode)
+    {
+        auto mod = wf::get_core().seat->modifier_from_keycode(keycode);
+        if (!(mod & hold_mods))
+        {
+            return;
+        }
+
+        const bool commit = hold_moved;
+        hold_mods = 0;
+        if (!commit)
+        {
+            return;
+        }
+
+        if (wall && (current == atlas_mode_t::wall))
+        {
+            switch_workspace_all(wall_sel);
+            deactivate();
+        } else if (ring && !ring->closing())
+        {
+            if (auto v = ring->selected_view())
+            {
+                commit_ring(v);
+            }
+        }
     }
 
     void move_sel(int dx, int dy, wf::dimensions_t grid)

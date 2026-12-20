@@ -2488,7 +2488,7 @@ session_atlaskeys() {
     'xwayland = false' 'vwidth = 3' 'vheight = 2' '' \
     '[workspace-wallpaper]' "manifest = $_w/map" '' \
     '[atlas]' 'anim_duration = 100' 'wall_keys_default = 1' \
-    'workspace_5 = m' '' \
+    'workspace_5 = m' '' '[vswitch]' 'duration = 600' '' \
     '[output:HEADLESS-1]' 'mode = 1280x720@60000' 'position = 0,0' \
     > "$T/atlaskeys.ini"
   start_wayfire "$T/s22" "$T/atlaskeys.ini" 1
@@ -2523,6 +2523,44 @@ session_atlaskeys() {
   [ "$_p|$_s" = "1,1 out|1,1 in carried" ]
   check atlas-key-carry $? "M: [$_p] (want 1,1 out), Shift+M: [$_s] (want
     1,1 in carried)"
+
+  # Opened during a workspace slide (600ms here), the wall opens once it
+  # lands, where stock atlas refused; asked twice mid-slide, it does not.
+  _o1=$(jpy "[o['id'] for o in d if o['name'] == 'HEADLESS-1'][0]" \
+    < "$S/outputs.json")
+  _sw="{\"x\": 2, \"y\": 0, \"output-id\": $_o1}"
+  ipc vswitch/set-workspace "$_sw" > /dev/null
+  ipc atlas/wall '{}' > /dev/null; sleep 1.2
+  ring_key KEY_1; sleep 0.3; _s1=$(ring_ws)
+  ipc vswitch/set-workspace "$_sw" > /dev/null
+  ipc atlas/wall '{}' > /dev/null; ipc atlas/wall '{}' > /dev/null
+  sleep 1.2; ring_key KEY_1; sleep 0.3; _s2=$(ring_ws)
+  [ "$_s1|$_s2" = "0,0|2,0" ]
+  check atlas-over-slide $? "wall asked mid-slide, then 1: [$_s1] (want
+    0,0, it opened), asked twice mid-slide, then 1: [$_s2] (want 2,0)"
+
+  # Tab steps in reading order and wraps: from (2,0), Tab Tab Shift-Tab
+  # is (0,1); from there Tab Tab Tab wraps to (0,0).
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6
+  ring_key KEY_TAB; ring_key KEY_TAB
+  key_down KEY_LEFTSHIFT; ring_key KEY_TAB; key_up KEY_LEFTSHIFT
+  ring_key KEY_ENTER; sleep 0.3; _t1=$(ring_ws)
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6
+  ring_key KEY_TAB; ring_key KEY_TAB; ring_key KEY_TAB
+  ring_key KEY_ENTER; sleep 0.3; _t2=$(ring_ws)
+  [ "$_t1|$_t2" = "0,1|0,0" ]
+  check atlas-tab $? "Tab Tab Shift-Tab Enter from (2,0) went to $_t1
+    (want 0,1); Tab x3 Enter from there went to $_t2 (want 0,0)"
+
+  # Hold and release: opened with Super held, Right then letting Super go
+  # commits; a tap (Super up with no move) leaves the wall open for M.
+  key_down KEY_LEFTMETA; ipc atlas/wall '{}' > /dev/null; sleep 0.6
+  ring_key KEY_RIGHT; key_up KEY_LEFTMETA; sleep 0.4; _h1=$(ring_ws)
+  key_down KEY_LEFTMETA; ipc atlas/wall '{}' > /dev/null; sleep 0.6
+  key_up KEY_LEFTMETA; sleep 0.3; ring_key KEY_M; sleep 0.3; _h2=$(ring_ws)
+  [ "$_h1|$_h2" = "1,0|1,1" ]
+  check atlas-hold $? "Super held, Right, Super up: $_h1 (want 1,0); a
+    tap then M: $_h2 (want 1,1, the wall stayed open)"
 
   # A desk's map arrives over IPC, as tackup sends hwdp's: it replaces the
   # ini's entries whole, and the next open shows and honours it. The
@@ -2707,6 +2745,15 @@ session_atlashints() {
   check ring-hint-two $? "caps [$_c3] then after S [$_c1] (want one left),
     focus after S [$_mid] (want alpha, not yet picked), after A [$_p2]
     (want beta), S Z A S [$_p3] (want delta), S S A [$_p4] (want beta)"
+
+  # Hold and release in the ring: Super held, Right, Super up picks the
+  # thumbnail right of alpha's, delta's.
+  ipc window-rules/focus-view "{\"id\": $_a}" > /dev/null; sleep 0.3
+  key_down KEY_LEFTMETA; ipc atlas/ring '{}' > /dev/null; sleep 0.5
+  ring_key KEY_RIGHT; key_up KEY_LEFTMETA; sleep 0.4; _r1=$(focused_app)
+  [ "$_r1" = delta ]
+  check ring-hold $? "Super held, Right, Super up focused $_r1 (want
+    delta)"
   alive || died ring-hint-two
   _live_stop
 }
