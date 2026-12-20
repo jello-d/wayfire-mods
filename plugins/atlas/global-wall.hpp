@@ -31,6 +31,7 @@
 #include <wayfire/config/types.hpp>
 
 #include "atlas-anim.hpp"
+#include "keycap.hpp"
 
 namespace atlas
 {
@@ -80,10 +81,12 @@ class global_wall_t
     // the ring does. nullopt lights every cell.
     void set_selection(std::optional<wf::point_t> cell);
 
-    // The single-key legend: a badge reading `label` in the top-left corner
-    // of each listed cell (replacing any earlier set); dims with its cell.
+    // The single-key legend: a keycap reading `label` in the top-left
+    // corner of each listed cell (replacing any earlier set), drawn above
+    // the dimming so it never fades.
     void set_keys(
-        const std::vector<std::pair<wf::point_t, std::string>>& keys);
+        const std::vector<std::pair<wf::point_t, std::string>>& keys,
+        const keycap_style_t& style);
 
     // Tint the grabbed view blue, "this is the window a drag will move", or
     // nullptr to clear. The blue preview shows the window at its OWN position

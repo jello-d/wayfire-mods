@@ -2450,8 +2450,10 @@ sys.exit(0 if l == [100, 90, 200] and
 
 # The wall's single keys on a 3x2 grid of flat blue workspaces. Cell (i,j)
 # sits at x = 1300 i s, y = 119 + 740 j s on screen, s = 1280/3880 (the
-# wall's 3880x1460 letterboxed into 1280x720); a badge is light text on a
-# dark box in its top-left corner, and blue has no light px at all.
+# wall's 3880x1460 letterboxed into 1280x720); a badge is a keycap in its
+# top-left corner, counted by its default fill, neon green (56,255,20),
+# which blue never is. Counted at FULL colour: a cap the dimming wash
+# reached would not match, so this also holds "drawn above the wash".
 key_badge() {
   python3 -I -c 'import sys
 d = open(sys.argv[1], "rb").read().split(b"\n", 3)
@@ -2460,8 +2462,11 @@ out = []
 for c in sys.argv[2:]:
     i, j = map(int, c.split(","))
     x0, y0 = int(1300 * i * s) + 6, int(119 + 740 * j * s) + 6
-    out.append(str(sum(1 for y in range(y0, y0 + 40) for x in range(x0, x0 + 50)
-                       if min(px[(y * w + x) * 3:(y * w + x) * 3 + 3]) > 150)))
+    def cap(x, y):
+        r, g, b = px[(y * w + x) * 3:(y * w + x) * 3 + 3]
+        return abs(r - 56) <= 8 and g >= 245 and abs(b - 20) <= 8
+    out.append(str(sum(1 for y in range(y0, y0 + 50) for x in range(x0, x0 + 60)
+                       if cap(x, y))))
 print(" ".join(out))' "$@"
 }
 key_shot() {
@@ -2497,9 +2502,9 @@ session_atlaskeys() {
   # (0,0) takes the default 1, (1,1) is workspace_5 = m, (1,0) has none
   _b=$(key_badge "$S/open.ppm" 0,0 1,0 1,1)
   set -- $_b
-  [ "$1" -gt 20 ] && [ "$2" = 0 ] && [ "$3" -gt 20 ]
-  check atlas-key-badge $? "light badge px in cells (0,0) (1,0) (1,1)
-    [$_b] (want >20, 0, >20)"
+  [ "$1" -gt 500 ] && [ "$2" = 0 ] && [ "$3" -gt 500 ]
+  check atlas-key-badge $? "full-colour cap px in cells (0,0) (1,0) (1,1),
+    (1,1) dimmed [$_b] (want >500, 0, >500)"
   ring_key KEY_M; sleep 0.3; _j1=$(ring_ws)
   ipc atlas/wall '{}' > /dev/null; sleep 0.6
   ring_key KEY_Z; sleep 0.3; _jz=$(ring_ws)
@@ -2573,11 +2578,28 @@ session_atlaskeys() {
   ipc atlas/wall '{}' > /dev/null; sleep 0.6
   ring_key KEY_2; sleep 0.3; _jx="$_jx $(ring_ws)"
   set -- $_bi
-  [ "$1" -gt 20 ] && [ "$2" = 0 ] && [ "$_jx" = "1,0 0,0" ]
+  [ "$1" -gt 500 ] && [ "$2" = 0 ] && [ "$_jx" = "1,0 0,0" ]
   check atlas-key-ipc $? "after setting workspace_2 = 1, defaults 1 2:
-    badge px (1,0) (1,1) [$_bi] (want >20, 0), 1 then 2 went to [$_jx]
+    cap px (1,0) (1,1) [$_bi] (want >500, 0), 1 then 2 went to [$_jx]
     (want 1,0 0,0)"
-  alive || died atlas-key-ipc
+
+  # The cap colour is an option: set over IPC, the next open uses it.
+  ipc wayfire/set-config-options \
+    '{"atlas/key_color": "1.0 0.0 1.0 1.0"}' > /dev/null
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6; key_shot style
+  _bs=$(key_badge "$S/style.ppm" 1,0)
+  _mg=$(python3 -I -c 'import sys
+d = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w = int(d[1].split()[0]); px = d[3]; s = 1280 / 3880
+x0, y0 = int(1300 * s) + 6, 119 + 6
+mg = bytes((255, 0, 255))
+print(sum(1 for y in range(y0, y0 + 50) for x in range(x0, x0 + 60)
+          if px[(y * w + x) * 3:(y * w + x) * 3 + 3] == mg))' "$S/style.ppm")
+  ring_key KEY_ESC; sleep 0.3
+  [ "$_bs" = 0 ] && [ "$_mg" -gt 500 ]
+  check atlas-key-style $? "key_color magenta: cell (1,0) cap has $_bs
+    green px (want 0) and $_mg magenta (want >500)"
+  alive || died atlas-key-style
   _live_stop
 }
 
@@ -2674,20 +2696,19 @@ print("%d %d" % (sum(p[0] for p in pts) // len(pts),
 # order (alpha delta beta) is not the order they were created in, so
 # hints dealt in window order fail: a s d by default, aa as sa from the
 # alphabet "a s".
-# A hint's cap is black at 0.65 over a white (or dimmed) thumbnail: grey
-# 50..100, which neither the thumbnails nor the dark floor are. Counted
-# only in each thumbnail's top-left corner (measured: they start near
-# (127,62), (755,61) and (127,412)), since the titles use the same box.
-# Prints the three counts.
+# A hint's cap is the keycap's default neon green (56,255,20) at full
+# colour (drawn above the wash), which neither the thumbnails nor the
+# floor are. Counted in each thumbnail's top-left corner (measured: they
+# start near (127,62), (755,61) and (127,412)). Prints the three counts.
 hint_caps() {
   WAYLAND_DISPLAY=$WLD XDG_RUNTIME_DIR=$RUN grim -t ppm - | python3 -I -c '
 import sys
 d = sys.stdin.buffer.read().split(b"\n", 3)
 w = int(d[1].split()[0]); px = d[3]
-def grey(x, y):
-    p = px[(y * w + x) * 3:(y * w + x) * 3 + 3]
-    return 50 <= p[0] <= 100 and p[0] == p[1] == p[2]
-print(*(sum(grey(x, y) for y in range(y0, y0 + 60) for x in range(x0, x0 + 70))
+def cap(x, y):
+    r, g, b = px[(y * w + x) * 3:(y * w + x) * 3 + 3]
+    return abs(r - 56) <= 8 and g >= 245 and abs(b - 20) <= 8
+print(*(sum(cap(x, y) for y in range(y0, y0 + 60) for x in range(x0, x0 + 70))
         for x0, y0 in ((127, 62), (755, 61), (127, 412))))'
 }
 # caps_shown <counts>: how many of the three corners hold a cap

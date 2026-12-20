@@ -394,8 +394,7 @@ struct slot_t
     wf::cairo_text_t title;     // the window's title, drawn on its thumbnail
     float title_scale = 1;      // the scale the title was rendered at
     std::string hint;           // the keys that pick it ("" = none)
-    wf::cairo_text_t hint_text; // its keycap, top-left on the thumbnail
-    float hint_scale = 1;
+    keycap_t hint_cap;          // its keycap, top-left on the thumbnail
 
     wayfire_toplevel_view view() const
     {
@@ -605,18 +604,6 @@ class ring_render_instance_t : public wf::scene::render_instance_t
         slot_t& sl, wf::geometry_t cur, bool selected, double t)
     {
         const float a = (float)t;
-        // The hint, under the wash so it dims with its thumbnail; while a
-        // hint is half typed only the ones it could still become show.
-        if (!sl.hint.empty() && (sl.hint.rfind(self->typed, 0) == 0))
-        {
-            auto htex = sl.hint_text.get_texture();
-            auto hg   = keycap_rect(sl.hint_text, sl.hint_scale, cur);
-            if (htex && (hg.width > 0))
-            {
-                data.pass->add_texture(htex, data.target, hg, data.damage, a);
-            }
-        }
-
         if (!selected && (self->inactive_brightness < 1.0))
         {
             float d = (float)(1.0 - self->inactive_brightness) * a;
@@ -636,6 +623,19 @@ class ring_render_instance_t : public wf::scene::render_instance_t
             for (const auto& e : edges)
             {
                 data.pass->add_rect(c, data.target, e, data.damage);
+            }
+        }
+
+        // The hint, ABOVE the wash so it reads as loudly on a dimmed
+        // thumbnail as on the selected one; while a hint is half typed only
+        // the ones it could still become show.
+        if (!sl.hint.empty() && (sl.hint.rfind(self->typed, 0) == 0))
+        {
+            auto htex = sl.hint_cap.tex.get_texture();
+            auto hg   = keycap_rect(sl.hint_cap, cur);
+            if (htex && (hg.width > 0))
+            {
+                data.pass->add_texture(htex, data.target, hg, data.damage, a);
             }
         }
 
@@ -679,14 +679,15 @@ class global_ring_t::impl
     int gap;
     double inactive_brightness;
     std::string hint_keys;
+    keycap_style_t key_style;
     anim_driver_t driver;
     std::shared_ptr<ring_node_t> node;
 
     impl(bool all, wf::color_t bg, int g, int ms, double ib,
-        std::string hk) :
+        std::string hk, keycap_style_t ks) :
         all_ws(all), background(bg), gap(std::max(0, g)),
         inactive_brightness(std::clamp(ib, 0.0, 1.0)),
-        hint_keys(std::move(hk)), driver(ms)
+        hint_keys(std::move(hk)), key_style(ks), driver(ms)
     {}
 
     ~impl()
@@ -761,8 +762,7 @@ class global_ring_t::impl
                     ch = (char)std::toupper((unsigned char)ch);
                 }
 
-                render_keycap(s[k].hint_text, label, ts);
-                s[k].hint_scale = ts;
+                render_keycap(s[k].hint_cap, label, key_style, ts);
             }
 
             s[k].box  = fit_in(s[k].src.width, s[k].src.height,
@@ -946,9 +946,10 @@ class global_ring_t::impl
 };
 
 global_ring_t::global_ring_t(bool all_workspaces, wf::color_t background,
-    int gap, int anim_ms, double inactive_brightness, std::string hint_keys) :
+    int gap, int anim_ms, double inactive_brightness, std::string hint_keys,
+    keycap_style_t key_style) :
     priv(std::make_unique<impl>(all_workspaces, background, gap, anim_ms,
-        inactive_brightness, std::move(hint_keys)))
+        inactive_brightness, std::move(hint_keys), key_style))
 {}
 
 global_ring_t::~global_ring_t() = default;

@@ -110,8 +110,7 @@ class wall_node_t : public wf::scene::node_t
     struct badge_t
     {
         wf::point_t cell;
-        wf::cairo_text_t text;
-        float scale = 1;
+        keycap_t cap;
     };
     std::vector<std::unique_ptr<badge_t>> badges;
 
@@ -531,20 +530,6 @@ class wall_render_instance_t : public wf::scene::render_instance_t
             }
         }
 
-        // Key badges, under the wash so they dim with their cell, faded in
-        // with the zoom; a cell too small for its badge (mid-zoom) has none.
-        for (auto& b : self->badges)
-        {
-            auto tex = b->text.get_texture();
-            auto g   = keycap_rect(b->text, b->scale, wf::scale_box(A, B,
-                self->cell_rect(b->cell.x, b->cell.y)));
-            if (tex && (g.width > 0))
-            {
-                data.pass->add_texture(tex, data.target, g, data.damage,
-                    (float)t);
-            }
-        }
-
         // Selection: every OTHER cell takes a black wash down to
         // inactive_brightness, the ring's cue, so the selected workspace
         // reads bold. It fades in with the zoom (t), so the open starts from
@@ -567,6 +552,21 @@ class wall_render_instance_t : public wf::scene::render_instance_t
                         wf::scale_box(A, B, self->cell_rect(i, j)),
                         data.damage);
                 }
+            }
+        }
+
+        // Key badges, ABOVE the wash so a key reads as loudly on a dimmed
+        // cell as on the lit one; faded in with the zoom, and none on a cell
+        // too small for it (mid-zoom).
+        for (auto& b : self->badges)
+        {
+            auto tex = b->cap.tex.get_texture();
+            auto g   = keycap_rect(b->cap, wf::scale_box(A, B,
+                self->cell_rect(b->cell.x, b->cell.y)));
+            if (tex && (g.width > 0))
+            {
+                data.pass->add_texture(tex, data.target, g, data.damage,
+                    (float)t);
             }
         }
 
@@ -695,7 +695,8 @@ global_wall_t::drop_target(wf::pointf_t global) const
 }
 
 void global_wall_t::set_keys(
-    const std::vector<std::pair<wf::point_t, std::string>>& keys)
+    const std::vector<std::pair<wf::point_t, std::string>>& keys,
+    const keycap_style_t& style)
 {
     auto wn = std::dynamic_pointer_cast<wall_node_t>(node);
     if (!wn)
@@ -714,9 +715,8 @@ void global_wall_t::set_keys(
         }
 
         auto b = std::make_unique<wall_node_t::badge_t>();
-        b->cell  = cell;
-        b->scale = sc;
-        render_keycap(b->text, label, sc);
+        b->cell = cell;
+        render_keycap(b->cap, label, style, sc);
         wn->badges.push_back(std::move(b));
     }
 

@@ -25,6 +25,8 @@
 #include <wayfire/geometry.hpp>
 #include <wayfire/toplevel-view.hpp>
 
+#include "keycap.hpp"
+
 namespace atlas
 {
 class global_ring_t
@@ -34,9 +36,11 @@ class global_ring_t
     // (ring_all). background is the opaque backdrop; gap is the pixel gap
     // between grid cells; anim_ms is the open/close animation duration;
     // inactive_brightness dims every thumbnail but the selected one;
-    // hint_keys is the alphabet the thumbnails' hints are made from.
+    // hint_keys is the alphabet the thumbnails' hints are made from, drawn
+    // as keycaps of key_style.
     global_ring_t(bool all_workspaces, wf::color_t background, int gap,
-        int anim_ms, double inactive_brightness, std::string hint_keys);
+        int anim_ms, double inactive_brightness, std::string hint_keys,
+        keycap_style_t key_style);
     ~global_ring_t();
 
     global_ring_t(const global_ring_t&) = delete;

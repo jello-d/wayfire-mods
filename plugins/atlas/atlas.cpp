@@ -206,6 +206,15 @@ class atlas_t : public wf::plugin_interface_t,
     wf::option_wrapper_t<std::string> wall_keys_default{
         "atlas/wall_keys_default"};
     wf::option_wrapper_t<std::string> ring_hints{"atlas/ring_hints"};
+    wf::option_wrapper_t<wf::color_t> key_color{"atlas/key_color"};
+    wf::option_wrapper_t<wf::color_t> key_text_color{"atlas/key_text_color"};
+    wf::option_wrapper_t<int> key_size{"atlas/key_size"};
+
+    atlas::keycap_style_t key_style()
+    {
+        return {(wf::color_t)key_color, (wf::color_t)key_text_color,
+            (int)key_size};
+    }
 
     wf::ipc_activator_t bind_wall{"atlas/wall"};
     wf::ipc_activator_t bind_ring{"atlas/ring"};
@@ -229,6 +238,9 @@ class atlas_t : public wf::plugin_interface_t,
             }
         });
         wall_keys_default.set_callback([this] () { apply_wall_keys(); });
+        key_color.set_callback([this] () { apply_wall_keys(); });
+        key_text_color.set_callback([this] () { apply_wall_keys(); });
+        key_size.set_callback([this] () { apply_wall_keys(); });
 
         bind_wall.set_handler([this] (wf::output_t*, wayfire_view)
         {
@@ -379,7 +391,7 @@ class atlas_t : public wf::plugin_interface_t,
                 badges.emplace_back(k.cell, k.label);
             }
 
-            wall->set_keys(badges);
+            wall->set_keys(badges, key_style());
         }
     }
 
@@ -730,7 +742,8 @@ class atlas_t : public wf::plugin_interface_t,
             ring = std::make_unique<atlas::global_ring_t>(
                 mode == atlas_mode_t::ring_all, (wf::color_t)background,
                 (int)gap_size, (int)anim_duration,
-                (double)inactive_brightness, (std::string)ring_hints);
+                (double)inactive_brightness, (std::string)ring_hints,
+                key_style());
             if (!ring->start())
             {
                 ring.reset();

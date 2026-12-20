@@ -112,6 +112,27 @@
                 <default>a s d f g h j k l q w e r t y u i o p z x c v b n m</default>
             </option>
 
+            <option name="key_color" type="color">
+                <_short>Key color</_short>
+                <_long>Fill of the keycaps the wall's keys and the ring's
+                hints are shown on (RGBA, 0..1). Loud by design, so a key is
+                found at a glance over any wallpaper or window.</_long>
+                <default>0.22 1.0 0.08 1.0</default>
+            </option>
+
+            <option name="key_text_color" type="color">
+                <_short>Key text color</_short>
+                <_long>Text of the keycaps (RGBA, 0..1).</_long>
+                <default>0.0 0.0 0.0 1.0</default>
+            </option>
+
+            <option name="key_size" type="int">
+                <_short>Key size</_short>
+                <_long>Font size of the keycaps, in pixels at scale 1.</_long>
+                <default>22</default>
+                <min>8</min>
+            </option>
+
             <option name="wall_keys_default" type="string">
                 <_short>Default wall keys</_short>
                 <_long>Keys handed out in order, row-major, to every workspace
