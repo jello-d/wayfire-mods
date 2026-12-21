@@ -2537,7 +2537,8 @@ key_view_ws() {
 # The wall goes in the largest grid lying wholly on panels: the band x
 # 64..1008, y 195..768 over all three allows 330.6px cells, so the grid is
 # x 195.4..876.6, y 195..768, and cell (0,0) maps its desk at 0.328.
-# Stock fits the grid to the union, half of it where no panel is.
+# Stock fits the grid to the union, half of it where no panel is. The ring
+# (ring-fit) takes its grid from the same covered rectangles.
 session_atlasfit() {
   _w=$T/atlasfit; mkdir -p "$_w"; : > "$_w/map"
   ppm "$_w/blue.ppm" 64 36 "40 40 200"
@@ -2603,6 +2604,52 @@ print(" ".join(map(str, runs)) or "none")' "$S/fit.ppm")
     *) check atlas-gap 1 "background runs at y=300, x 480..575: $_run
       (want one of 20)" ;;
   esac
+  ring_key KEY_ESC; sleep 0.3
+  # The ring on the same desk, two windows: each thumbnail's bright box
+  # (lit 255 or dimmed 179, the selection frame included) must lie wholly
+  # on the outputs, sampled 21x21 against list-outputs. Stock lays the grid
+  # over the union and the left thumbnail runs into the void beside DP-9.
+  for _n in 1 2; do
+    client fit$_n foot -c "$T/foot.ini" -o colors.background=ffffff \
+      -T same --app-id "fit$_n" sleep 600
+    _v=$(wait_view "v['app-id'] == 'fit$_n'" | jpy "d['id']")
+    place "$_v" 20 20 500 300
+  done
+  sleep 0.3
+  ipc atlas/ring '{}' > /dev/null; sleep 0.6; key_shot ring
+  _thumbs=$(python3 -I -c 'import json, sys
+d = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w, h = map(int, d[1].split()); px = d[3]
+outs = [o["geometry"] for o in json.load(open(sys.argv[2]))]
+def bright(x, y):
+    return min(px[(y * w + x) * 3:(y * w + x) * 3 + 3]) > 150
+cols = [[y for y in range(h) if bright(x, y)] for x in range(w)]
+boxes, run = [], []
+for x in range(w + 1):
+    if x < w and cols[x]:
+        run.append(x)
+    elif run:
+        ys = [y for c in run for y in cols[c]]
+        boxes.append((run[0], min(ys), run[-1], max(ys))); run = []
+def on(x, y):
+    return any(o["x"] <= x < o["x"] + o["width"] and
+               o["y"] <= y < o["y"] + o["height"] for o in outs)
+for x0, y0, x1, y1 in boxes:
+    off = sum(1 for a in range(21) for b in range(21)
+              if not on(x0 + (x1 - x0) * a / 20, y0 + (y1 - y0) * b / 20))
+    print("%d,%d-%d,%d:%d" % (x0, y0, x1, y1, off))' "$S/ring.ppm" \
+    "$S/outputs.json" | tr '\n' ' ')
+  set -- $_thumbs
+  _ok=1
+  if [ "$#" = 2 ]; then
+    for _t in "$@"; do
+      _b=${_t%:*}; _x0=${_b%%,*}; _x1=${_b#*-}; _x1=${_x1%%,*}
+      [ "${_t##*:}" = 0 ] && [ $((_x1 - _x0)) -gt 300 ] || _ok=0
+    done
+  else _ok=0; fi
+  [ "$_ok" = 1 ]
+  check ring-fit $? "thumbnail boxes x0,y0-x1,y1:samples off the outputs
+    [$_thumbs] (want two, each wider than 300, 0 off)"
   _live_stop
 }
 

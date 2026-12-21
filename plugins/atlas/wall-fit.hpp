@@ -6,7 +6,8 @@
 // SCREEN pixels between cells. Fitting the grid to the union's bounding box
 // put cells where no panel is: on a jagged desk most of a cell could be
 // invisible. fit_wall() finds the largest grid that lies wholly on real
-// outputs; everything else on every panel is letterbox.
+// outputs; everything else on every panel is letterbox. The ring scores the
+// same candidates by its thumbnails' area (best_covered).
 //
 // No wayfire in here, so test/wall-fit.t compiles it on its own.
 
@@ -27,21 +28,17 @@ struct wall_fit_t
     double cell_h = 0;
 };
 
-// The largest n x m grid of cells of aspect `aspect` (width / height), `gap`
-// pixels between neighbours, inside the union of `outs`. Every candidate is
-// a rectangle whose edges are output edges and which outputs cover entirely
-// (the best grid can always grow until it touches such edges); the grid is
-// centred in the candidate that allows the widest cell. The first candidate
-// wins a tie, so the answer is the same for the same layout.
-inline wall_fit_t fit_wall(const std::vector<fit_rect_t>& outs, int n, int m,
-    double aspect, double gap)
+// The covered rectangle with the highest score(w, h): every candidate is a
+// rectangle whose edges are output edges and which the outputs cover
+// entirely (anything that fits on the outputs fits in one of them). Returns
+// {0,0,0,0} when no candidate scores above 0. The first candidate wins a
+// tie, so the answer is the same for the same layout. Shared by the wall
+// (fit_wall below) and the ring (its thumbnails' total area).
+template<class Score>
+fit_rect_t best_covered(const std::vector<fit_rect_t>& outs, Score score)
 {
-    wall_fit_t best;
-    if (outs.empty() || (n < 1) || (m < 1) || !(aspect > 0))
-    {
-        return best;
-    }
-
+    fit_rect_t best;
+    double best_score = 0;
     std::vector<double> xs, ys;
     for (auto& o : outs)
     {
@@ -107,27 +104,52 @@ inline wall_fit_t fit_wall(const std::vector<fit_rect_t>& outs, int n, int m,
                         break;
                     }
 
-                    double rw = xs[i1 + 1] - xs[i0];
-                    double rh = ys[j1 + 1] - ys[j0];
-                    double cw = std::min((rw - (n - 1) * gap) / n,
-                        (rh - (m - 1) * gap) / m * aspect);
-                    if (!(cw > best.cell_w))
+                    fit_rect_t r{xs[i0], ys[j0], xs[i1 + 1] - xs[i0],
+                        ys[j1 + 1] - ys[j0]};
+                    double sc = score(r.w, r.h);
+                    if (sc > best_score)
                     {
-                        continue;
+                        best_score = sc;
+                        best = r;
                     }
-
-                    double ch = cw / aspect;
-                    double gw = n * cw + (n - 1) * gap;
-                    double gh = m * ch + (m - 1) * gap;
-                    best.cell_w = cw;
-                    best.cell_h = ch;
-                    best.grid   = {xs[i0] + (rw - gw) / 2,
-                        ys[j0] + (rh - gh) / 2, gw, gh};
                 }
             }
         }
     }
 
+    return best;
+}
+
+// The largest n x m grid of cells of aspect `aspect` (width / height), `gap`
+// pixels between neighbours, inside the union of `outs`, centred in the
+// covered rectangle that allows the widest cell.
+inline wall_fit_t fit_wall(const std::vector<fit_rect_t>& outs, int n, int m,
+    double aspect, double gap)
+{
+    wall_fit_t best;
+    if ((n < 1) || (m < 1) || !(aspect > 0))
+    {
+        return best;
+    }
+
+    auto cell_w = [&] (double w, double h)
+    {
+        return std::min((w - (n - 1) * gap) / n,
+            (h - (m - 1) * gap) / m * aspect);
+    };
+    auto r = best_covered(outs, cell_w);
+    double cw = cell_w(r.w, r.h);
+    if (!(cw > 0))
+    {
+        return best;
+    }
+
+    double ch = cw / aspect;
+    double gw = n * cw + (n - 1) * gap;
+    double gh = m * ch + (m - 1) * gap;
+    best.cell_w = cw;
+    best.cell_h = ch;
+    best.grid   = {r.x + (r.w - gw) / 2, r.y + (r.h - gh) / 2, gw, gh};
     return best;
 }
 }

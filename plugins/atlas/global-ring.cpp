@@ -10,6 +10,7 @@
 #include "atlas-anim.hpp"
 #include "keycap.hpp"
 #include "wall-keys.hpp"
+#include "wall-fit.hpp"
 #include "../global-wset.hpp"
 
 #include <algorithm>
@@ -103,6 +104,59 @@ std::vector<wf::geometry_t> grid_cells(size_t n, wf::geometry_t area, int gap)
     }
 
     return cells;
+}
+
+// Where the ring's grid goes: the rectangle lying wholly on real outputs
+// (wall-fit.hpp) in which the thumbnails come out largest, so on a jagged
+// desk no cell falls where no panel is. Scored by the total thumbnail area,
+// fit_in's way (aspect kept, never above real size), the covered area
+// breaking a tie (every window at full size). One output, or outputs that
+// make a rectangle: the whole union, as before.
+wf::geometry_t ring_area(const std::vector<placed_view_t>& views, int gap)
+{
+    std::vector<fit_rect_t> outs;
+    for (auto *wo : wf::get_core().output_layout->get_outputs())
+    {
+        auto g = wo->get_layout_geometry();
+        outs.push_back({g.x, g.y, g.width, g.height});
+    }
+
+    std::vector<wf::geometry_t> boxes;
+    for (auto& pv : views)
+    {
+        boxes.push_back(pv.view->get_transformed_node()->get_bounding_box());
+    }
+
+    const size_t n = views.size();
+    const int cols = (int)std::ceil(std::sqrt((double)n));
+    const int rows = (int)std::ceil((double)n / cols);
+    auto r = best_covered(outs, [&] (double w, double h)
+    {
+        double cw = (w - gap * (cols + 1)) / cols;
+        double ch = (h - gap * (rows + 1)) / rows;
+        if ((cw <= 0) || (ch <= 0))
+        {
+            return 0.0;
+        }
+
+        double area = 0;
+        for (auto& b : boxes)
+        {
+            if ((b.width > 0) && (b.height > 0))
+            {
+                double sc = std::min({cw / b.width, ch / b.height, 1.0});
+                area += b.width * b.height * sc * sc;
+            }
+        }
+
+        return area + 1e-9 * w * h;
+    });
+    if ((r.w <= 0) || (r.h <= 0))
+    {
+        return outputs_union();
+    }
+
+    return {r.x, r.y, r.w, r.h};
 }
 
 // Assign each view to a distinct grid cell so the TOTAL travel from every
@@ -707,7 +761,7 @@ class global_ring_t::impl
         node->driver = &driver;
         node->inactive_brightness = inactive_brightness;
         node->cols = (int)std::ceil(std::sqrt((double)views.size()));
-        auto cells = grid_cells(views.size(), outputs_union(), gap);
+        auto cells = grid_cells(views.size(), ring_area(views, gap), gap);
 
         // Build every slot's real start rect first; the cell each lands in is
         // decided afterwards by the minimal-movement assignment, not by
