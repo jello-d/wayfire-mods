@@ -74,10 +74,19 @@
                 <default>0.7</default>
             </option>
 
+            <option name="cell_color" type="color">
+                <_short>Wall cell color</_short>
+                <_long>The card each workspace sits on in the wall (RGBA,
+                0..1), under its windows: where the desk has no panel, and
+                against the background between cells, it shows where one
+                workspace ends and the next begins.</_long>
+                <default>0.2 0.2 0.2 1.0</default>
+            </option>
+
             <option name="gap_size" type="int">
                 <_short>Gap size</_short>
-                <_long>Pixels of gap between cells or windows in the
-                layout.</_long>
+                <_long>Screen pixels between the wall's cells and between
+                the ring's windows.</_long>
                 <default>20</default>
             </option>
             <option name="anim_duration" type="int">

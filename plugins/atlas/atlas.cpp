@@ -200,6 +200,7 @@ class atlas_t : public wf::plugin_interface_t,
     wf::option_wrapper_t<int> gap_size{"atlas/gap_size"};
     wf::option_wrapper_t<int> anim_duration{"atlas/anim_duration"};
     wf::option_wrapper_t<wf::color_t> background{"atlas/background"};
+    wf::option_wrapper_t<wf::color_t> cell_color{"atlas/cell_color"};
     wf::option_wrapper_t<double> inactive_brightness{
         "atlas/inactive_brightness"};
     wf::option_wrapper_t<wf::config::compound_list_t<std::string>> wall_keys{
@@ -775,7 +776,8 @@ class atlas_t : public wf::plugin_interface_t,
             // wall renders at the scene root, so it spans outputs without any
             // lift: just insert the node.
             wall = std::make_unique<atlas::global_wall_t>((int)gap_size,
-                (wf::color_t)background, (int)anim_duration,
+                (wf::color_t)background, (wf::color_t)cell_color,
+                (int)anim_duration,
                 (double)inactive_brightness);
             wall->start();
             apply_wall_keys();

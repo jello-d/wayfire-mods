@@ -2418,14 +2418,15 @@ session_atlaswall() {
     ppm "$_w/c$_x$_y.ppm" 64 36 "$((40 + 60 * _x)) $((40 + 50 * _y)) 200"
     echo "$_x $_y $_w/c$_x$_y.ppm" >> "$_w/map"
   done; done
+  # The labels sit mid-panel: the key cap covers a cell's top-left corner.
   _pl='ipc ipc-rules stipc vswitch workspace-wallpaper atlas surface-names'
   printf '%s\n' '[core]' "plugins = $_pl" \
     'xwayland = false' 'vwidth = 3' 'vheight = 4' '' \
     '[workspace-wallpaper]' "manifest = $_w/map" '' \
     '[surface-names]' 'background_color = \#FF0000FF' \
     'text_color = \#FF0000FF' 'show_unlabelled = false' \
-    'HEADLESS-1_workspace_1_1 = 0 0 0.3 0.3 home' \
-    'HEADLESS-1_workspace_5_1 = 0 0 0.3 0.3 five' '' \
+    'HEADLESS-1_workspace_1_1 = 0.6 0.6 0.3 0.3 home' \
+    'HEADLESS-1_workspace_5_1 = 0.6 0.6 0.3 0.3 five' '' \
     '[output:HEADLESS-1]' 'mode = 1280x720@60000' 'position = 0,0' \
     > "$T/atlaswall.ini"
   start_wayfire "$T/s20" "$T/atlaswall.ini" 1
@@ -2531,6 +2532,80 @@ key_view_ws() {
     < 1280 and 0 <= v['geometry']['y'] < 720 else 'out') for v in d
     if v['app-id'] == '$1')"
 }
+# session_atlasfit: the docked dragonfly desk at 1/5 scale (eDP-1 under
+# DP-9, DP-7 portrait to the right; union 1008x843, mostly no panel), 2x2.
+# The wall goes in the largest grid lying wholly on panels: the band x
+# 64..1008, y 195..768 over all three allows 330.6px cells, so the grid is
+# x 195.4..876.6, y 195..768, and cell (0,0) maps its desk at 0.328.
+# Stock fits the grid to the union, half of it where no panel is.
+session_atlasfit() {
+  _w=$T/atlasfit; mkdir -p "$_w"; : > "$_w/map"
+  ppm "$_w/blue.ppm" 64 36 "40 40 200"
+  for _x in 0 1; do for _y in 0 1; do
+    echo "$_x $_y $_w/blue.ppm" >> "$_w/map"
+  done; done
+  printf '%s\n' '[core]' \
+    'plugins = ipc ipc-rules stipc vswitch workspace-wallpaper atlas' \
+    'xwayland = false' 'vwidth = 2' 'vheight = 2' '' \
+    '[workspace-wallpaper]' "manifest = $_w/map" '' \
+    '[atlas]' 'anim_duration = 100' 'gap_size = 20' '' \
+    '[output:HEADLESS-1]' 'mode = 576x360@60000' 'position = 0,483' '' \
+    '[output:HEADLESS-2]' 'mode = 432x768@60000' 'position = 576,0' '' \
+    '[output:HEADLESS-3]' 'mode = 512x288@60000' 'position = 64,195' \
+    > "$T/atlasfit.ini"
+  start_wayfire "$T/s25" "$T/atlasfit.ini" 3
+  sleep 1
+  ipc atlas/wall '{}' > /dev/null; sleep 0.6; key_shot fit
+  # "name=r,g,b" at layout points (grim's shot starts at the union's 0,0):
+  # letterbox on each panel (DP-9 left of the grid, DP-7 right of it, eDP-1
+  # below it), then in cell (0,0): its desk's DP-7 (blue) and its desk's
+  # top-left corner, where no panel is (the card).
+  _px=$(python3 -I -c 'import sys
+d = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w = int(d[1].split()[0]); px = d[3]
+for name, x, y in (("dp9", 100, 300), ("dp7", 950, 700), ("edp", 300, 820),
+                   ("blue", 458, 293), ("card", 205, 205)):
+    i = (y * w + x) * 3
+    print("%s=%d,%d,%d" % ((name,) + tuple(px[i:i + 3])))' "$S/fit.ppm" \
+    | tr '\n' ' ')
+  _bad=$(printf '%s\n' "$_px" | python3 -I -c 'import sys
+want = {"dp9": (26, 26, 26), "dp7": (26, 26, 26), "edp": (26, 26, 26),
+        "blue": (40, 40, 200), "card": (51, 51, 51)}
+bad = []
+for kv in sys.stdin.read().split():
+    k, v = kv.split("=")
+    got = tuple(int(c) for c in v.split(","))
+    if any(abs(a - b) > 3 for a, b in zip(got, want[k])):
+        bad.append(k)
+print(" ".join(bad))')
+  [ -z "$_bad" ]
+  check atlas-fit $? "letterbox on all three panels, blue and card in cell
+    (0,0): [$_px] wrong: [${_bad:-none}]"
+  # The gap: along y=300 (DP-9) the background run between cell (0,0)'s
+  # right edge (526) and (1,0)'s left (546) is gap_size SCREEN pixels.
+  _run=$(python3 -I -c 'import sys
+d = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w = int(d[1].split()[0]); px = d[3]
+def bg(x):
+    i = (300 * w + x) * 3
+    return all(abs(c - 26) <= 3 for c in px[i:i + 3])
+runs, n = [], 0
+for x in range(480, 576):
+    if bg(x):
+        n += 1
+    elif n:
+        runs.append(n); n = 0
+if n:
+    runs.append(n)
+print(" ".join(map(str, runs)) or "none")' "$S/fit.ppm")
+  case $_run in
+    19 | 20 | 21) check atlas-gap 0 "one $_run px gap at y=300 (want 20)" ;;
+    *) check atlas-gap 1 "background runs at y=300, x 480..575: $_run
+      (want one of 20)" ;;
+  esac
+  _live_stop
+}
+
 session_atlaskeys() {
   _w=$T/atlaskeys; mkdir -p "$_w"; : > "$_w/map"
   ppm "$_w/blue.ppm" 64 36 "40 40 200"
@@ -2888,6 +2963,7 @@ session_edgedesk
 session_atlaswall
 session_atlasring
 session_atlaskeys
+session_atlasfit
 session_atlastab
 session_atlashints
 [ "$FAILS" = 0 ] || fail "$FAILS live check(s) failed against $P"

@@ -3,6 +3,7 @@
 
 #include "global-wall.hpp"
 #include "keycap.hpp"
+#include "wall-fit.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -79,11 +80,20 @@ struct tile_t
 class wall_node_t : public wf::scene::node_t
 {
   public:
-    int gap_size;
+    // The gap between cells is gap_px SCREEN pixels once the wall is open;
+    // gap_size is the same gap in wall coordinates (a cell is u wide there),
+    // derived from the fit.
+    double gap_px;
+    double gap_size;
     int grid_w = 1;
     int grid_h = 1;
     wf::color_t background;
+    wf::color_t cell_color;   // each cell's card, under its tiles
     wf::geometry_t u{0, 0, 0, 0};       // outputs' union, in layout coords
+    // Where the open grid sits: the largest grid lying wholly on real outputs
+    // (wall-fit.hpp); the rest of every output is letterbox. u when nothing
+    // fits.
+    wf::geometry_t target{0, 0, 0, 0};
     std::vector<std::vector<std::vector<tile_t>>> tiles;   // [i][j][output]
     // drag-target tile: (output, cell)
     std::optional<wf::point_t> selection;   // keyboard-selected cell
@@ -120,8 +130,9 @@ class wall_node_t : public wf::scene::node_t
         return selection && (inactive_brightness < 1.0);
     }
 
-    wall_node_t(int gap, wf::color_t bg) :
-        node_t(false), gap_size(gap), background(bg)
+    wall_node_t(int gap, wf::color_t bg, wf::color_t cell) :
+        node_t(false), gap_px(std::max(0, gap)), gap_size(gap_px),
+        background(bg), cell_color(cell)
     {
         u = outputs_union();
         auto outputs = wf::get_core().output_layout->get_outputs();
@@ -132,6 +143,8 @@ class wall_node_t : public wf::scene::node_t
             grid_h = g.height;
             cur    = outputs.front()->wset()->get_current_workspace();
         }
+
+        fit_target(outputs);
 
         tiles.resize(grid_w);
         for (int i = 0; i < grid_w; i++)
@@ -152,6 +165,30 @@ class wall_node_t : public wf::scene::node_t
                     tiles[i][j].push_back(std::move(t));
                 }
             }
+        }
+    }
+
+    // Fill target and gap_size from the outputs' real rectangles.
+    void fit_target(const std::vector<wf::output_t*>& outputs)
+    {
+        target = u;
+        if ((u.width <= 0) || (u.height <= 0))
+        {
+            return;
+        }
+
+        std::vector<fit_rect_t> rects;
+        for (auto *wo : outputs)
+        {
+            auto g = wo->get_layout_geometry();
+            rects.push_back({g.x, g.y, g.width, g.height});
+        }
+
+        auto f = fit_wall(rects, grid_w, grid_h, u.width / u.height, gap_px);
+        if (f.cell_w > 0)
+        {
+            target   = {f.grid.x, f.grid.y, f.grid.w, f.grid.h};
+            gap_size = gap_px * u.width / f.cell_w;
         }
     }
 
@@ -207,7 +244,7 @@ class wall_node_t : public wf::scene::node_t
     // The whole grid's on-screen rect, once the open animation is done.
     wf::geometry_t grid_screen() const
     {
-        return fit(wall_rect(), u);
+        return fit(wall_rect(), target);
     }
 
     // Map a wall-coord box to its on-screen (layout-coord) rect: the same
@@ -296,8 +333,8 @@ class wall_node_t : public wf::scene::node_t
 
         auto w = to_wall(p);
         double wx = w.x, wy = w.y;
-        int cw = u.width + gap_size;
-        int ch = u.height + gap_size;
+        double cw = u.width + gap_size;
+        double ch = u.height + gap_size;
         int i  = (int)std::floor(wx / cw);
         int j  = (int)std::floor(wy / ch);
         if ((i < 0) || (i >= grid_w) || (j < 0) || (j >= grid_h))
@@ -512,7 +549,22 @@ class wall_render_instance_t : public wf::scene::render_instance_t
         const double t = self->t();
         auto A = lerp_geometry(
             self->cell_rect(self->cur.x, self->cur.y), self->wall_rect(), t);
-        auto B = self->fit(A, self->get_bounding_box());
+        // The box zooms with it: the union at t=0, the fitted target at 1.
+        auto B = self->fit(A, lerp_geometry(self->u, self->target, t));
+
+        // Each cell's card first: the gap and letterbox stay background, so
+        // a cell reads as one piece even where the desk has no panel.
+        const auto& cc = self->cell_color;
+        const wf::color_t card{cc.r * cc.a, cc.g * cc.a, cc.b * cc.a, cc.a};
+        for (int i = 0; i < self->grid_w; i++)
+        {
+            for (int j = 0; j < self->grid_h; j++)
+            {
+                data.pass->add_rect(card, data.target,
+                    wf::scale_box(A, B, self->cell_rect(i, j)), data.damage);
+            }
+        }
+
         for (int i = 0; i < self->grid_w; i++)
         {
             for (int j = 0; j < self->grid_h; j++)
@@ -620,9 +672,10 @@ void wall_node_t::gen_render_instances(
 }
 } // namespace
 
-global_wall_t::global_wall_t(int gap, wf::color_t bg, int anim_ms,
-    double ib) :
-    gap_size(gap), background(bg), anim_ms(anim_ms), driver(anim_ms),
+global_wall_t::global_wall_t(int gap, wf::color_t bg, wf::color_t cell,
+    int anim_ms, double ib) :
+    gap_size(gap), background(bg), cell_color(cell), anim_ms(anim_ms),
+    driver(anim_ms),
     inactive_brightness(std::clamp(ib, 0.0, 1.0))
 {}
 
@@ -638,7 +691,8 @@ void global_wall_t::start()
         return;
     }
 
-    auto wn = std::make_shared<wall_node_t>(gap_size, background);
+    auto wn = std::make_shared<wall_node_t>(gap_size, background,
+        cell_color);
     wn->driver = &driver;
     wn->inactive_brightness = inactive_brightness;
     node = wn;

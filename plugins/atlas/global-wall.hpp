@@ -3,9 +3,11 @@
 // atlas's workspace-grid renderer: presents the N-output logical desktop as one
 // grid of workspace thumbnails. Cell (i, j) is the FULL logical desktop: every
 // output's wset at workspace (i, j), composited at its layout offset. The whole
-// grid is scaled so the outputs' union shows the complete grid-sized array at
-// once, so the grid spans physical output boundaries (a cell divider lands
-// mid-panel, by design; see this dir's CLAUDE.md).
+// grid goes in the largest rectangle that lies wholly on real outputs
+// (wall-fit.hpp), so on a jagged desk no cell falls where no panel is; it may
+// still span output boundaries (a cell divider can land mid-panel, by
+// design). The rest of every output is letterbox. Cells sit on a card of
+// their own colour with a gap of real screen pixels between them.
 //
 // It renders on every output at once by living at the scene ROOT (not under an
 // output node), so unlike ring it needs no limit_region lift: each output just
@@ -36,13 +38,15 @@
 namespace atlas
 {
 // Owns the wall render node and its scene-graph membership. Construct with the
-// gap between cells and the backdrop colour; start() inserts the node at the
-// scene root, stop() (and the destructor) removes it.
+// gap between cells (screen pixels), the backdrop colour and the cells' card
+// colour; start() inserts the node at the scene root, stop() (and the
+// destructor) removes it.
 class global_wall_t
 {
   public:
     // inactive_brightness dims every cell but the selected one (1 = none).
-    global_wall_t(int gap_size, wf::color_t background, int anim_ms,
+    global_wall_t(int gap_size, wf::color_t background,
+        wf::color_t cell_color, int anim_ms,
         double inactive_brightness = 1.0);
     ~global_wall_t();
 
@@ -108,6 +112,7 @@ class global_wall_t
     std::shared_ptr<wf::scene::node_t> node;
     int gap_size;
     wf::color_t background;
+    wf::color_t cell_color;
     int anim_ms;
     anim_driver_t driver;               // open/close zoom
     double inactive_brightness;
