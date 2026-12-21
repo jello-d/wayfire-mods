@@ -17,6 +17,11 @@
 #   filters         a shader reading `frame_margins` sees the titlebar
 #   ipc-guard       moving a dialog to another output is refused over IPC
 #                   and the compositor survives (stock aborts on a dassert)
+#   ipc-size        configure-view refuses a width or height below 1 with
+#                   code invalid-size and the refusal changes nothing: not
+#                   the size, not the output it also named; a valid size
+#                   still applies (stock answers ok, stores the bad size and
+#                   moves the view)
 #   security-ctx    a client through a security-context socket sees EXACTLY
 #                   allowed_protocols, while a plain client still sees
 #                   screencopy (stock has no allowlist: its denylist leaks
@@ -563,6 +568,46 @@ check_ipc_guard() {
     *child/dialog*) check ipc-guard 0 "refused, compositor alive" ;;
     *) check ipc-guard 1 "unexpected reply: $_r" ;;
   esac
+}
+
+# check_ipc_size <foot view json>: bad sizes are refused, coded and with no
+# effect; a good one still lands (the positive control). Each bad request
+# also names the OTHER output: stock moved the view before it read the
+# geometry, so "refusal changes nothing" is a property of its own.
+check_ipc_size() {
+  _id=$(printf '%s\n' "$1" | jpy "d['id']")
+  _vi() { ipc window-rules/view-info "{\"id\": $_id}" | jpy "'%s %d %d' % (
+    d['info']['output-id'], d['info']['geometry']['width'],
+    d['info']['geometry']['height'])"; }
+  # Where it is NOW: earlier checks move it from where it mapped.
+  _before=$(_vi); _on=${_before%% *}; _bad=0; _d=
+  _o2=$(jpy "[o['id'] for o in d if o['id'] != $_on][0]" < "$S/outputs.json")
+  for _g in -5:1 1:-5 0:0 0.5:300; do
+    _r=$(ipc window-rules/configure-view "{\"id\": $_id, \"output_id\":
+      $_o2, \"geometry\": {\"x\": 10, \"y\": 10, \"width\": ${_g%:*},
+      \"height\": ${_g#*:}}}" 2>&1) || true
+    case $_r in
+      *'"invalid-size"'*) ;;
+      *) _bad=$((_bad + 1)); _d="$_d ${_g}=[$_r]" ;;
+    esac
+  done
+  sleep 0.3
+  _after=$(_vi)
+  [ "$_after" = "$_before" ] || { _bad=$((_bad + 1))
+    _d="$_d changed [$_before] to [$_after]"; }
+  ipc window-rules/configure-view "{\"id\": $_id, \"geometry\": {\"x\":
+    20, \"y\": 20, \"width\": 400, \"height\": 300}}" > /dev/null || true
+  # foot rounds to whole cells: near 400x300, on the output it was on
+  _near() { set -- $(_vi)
+    [ "$1" = "$_on" ] && [ $((400 - $2)) -lt 20 ] && [ $(($2 - 400)) -lt 20 ] \
+      && [ $((300 - $3)) -lt 20 ] && [ $(($3 - 300)) -lt 20 ]; }
+  if ! until_true _near; then
+    _bad=$((_bad + 1)); _d="$_d control 400x300 gave [$(_vi)]"
+  fi
+  if ! alive; then died ipc-size
+  elif [ "$_bad" = 0 ]; then
+    check ipc-size 0 "4 of 4 coded invalid-size, view unchanged, 400x300 lands"
+  else check ipc-size 1 "$_bad wrong:$_d"; fi
 }
 
 # interfaces <display>: the distinct global names a client on it is offered,
@@ -1192,6 +1237,7 @@ session_main() {
     check_ipc_identifier
     check_activation
     check_activation_ipc
+    check_ipc_size "$_foot"
   else
     check pixdecor 1 "foot never mapped"; check filters 1 "foot never mapped"
     check enclave-mark 1 "foot never mapped"
@@ -1201,6 +1247,7 @@ session_main() {
     check ipc-identifier 1 "foot never mapped"
     check activation 1 "foot never mapped"
     check activation-ipc 1 "foot never mapped"
+    check ipc-size 1 "foot never mapped"
   fi
   client dialog python3 -I "$HERE/test/live-dialog"; DLG_PID=$!
   check_ipc_guard

@@ -1,0 +1,49 @@
+--- a/plugins/ipc-rules/ipc-rules.cpp
++++ b/plugins/ipc-rules/ipc-rules.cpp
+@@ -273,6 +273,30 @@
+             return wf::ipc::json_error("invalid geometry");
+         }
+ 
++        // wayfire-mods (ipc-geometry-guard): parse and check the geometry
++        // before anything is applied, so a refusal changes nothing. A width
++        // or height below 1 is no window: it reached the renderer as an
++        // inverted rectangle, which pixman reports as "Invalid rectangle
++        // passed".
++        std::optional<wf::geometry_t> geometry;
++        if (data.has_member("geometry"))
++        {
++            geometry = wf::ipc::geometry_from_json(data["geometry"]);
++            if (!geometry)
++            {
++                return wf::ipc::json_error("invalid geometry");
++            }
++
++            // Written so that NaN fails too.
++            if (!(geometry->width >= 1) || !(geometry->height >= 1))
++            {
++                auto r = wf::ipc::json_error(
++                    "invalid size: width and height must be at least 1");
++                r["code"] = "invalid-size";
++                return r;
++            }
++        }
++
+         auto sticky = wf::ipc::json_get_optional_bool(data, "sticky");
+         auto tiled_edges = wf::ipc::json_get_optional_uint64(data, "tiled-edges");
+         if (tiled_edges.has_value() && (tiled_edges.value() > wf::TILED_EDGES_ALL))
+@@ -305,14 +329,8 @@
+             wf::move_view_to_output(toplevel, wo, !data.has_member("geometry"));
+         }
+ 
+-        if (data.has_member("geometry"))
++        if (geometry)
+         {
+-            auto geometry = wf::ipc::geometry_from_json(data["geometry"]);
+-            if (!geometry)
+-            {
+-                return wf::ipc::json_error("invalid geometry");
+-            }
+-
+             toplevel->toplevel()->pending().geometry = *geometry;
+         }
+ 

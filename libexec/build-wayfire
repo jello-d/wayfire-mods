@@ -192,7 +192,7 @@ WAYFIRE_PATCHES="wayfire-ipc-guard-dialog-output wayfire-startup-image
   wayfire-xdg-activation-sandbox wayfire-xdg-activation-ipc
   wayfire-ipc-security-context wayfire-ipc-toplevel-identifier
   wayfire-output-commit-backoff wayfire-ipc-name-dropped-client
-  wayfire-xdg-stale-commit"
+  wayfire-xdg-stale-commit wayfire-ipc-geometry-guard"
 _w=$(pin "$WAYFIRE_REF" "$WLROOTS_REF" \
   "$(for _p in $WAYFIRE_PATCHES; do cat "$PATCHES/$_p.patch"; done)")
 # Everything below builds AGAINST this wayfire, and our patches can change
