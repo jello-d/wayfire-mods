@@ -373,8 +373,10 @@ class image_cache_t {
   // Forget what no instance draws, past the bound in the header. An
   // instance holds what it is gathering, so nothing it waits on goes. A
   // failure is kept (it is a path, not a texture), so a broken file is not
-  // decoded again on every landing.
-  void trim() {
+  // decoded again on every landing. A pass that drops anything says so in
+  // one line, with the numbers that decided it (KiB) and what went: a drop
+  // is a decode the next desk change pays for.
+  void trim(const std::string& who) {
     size_t in_use = 0;
     std::vector<std::map<std::string, entry_t>::iterator> idle;
     for (auto it = entries.begin(); it != entries.end(); ++it) {
@@ -389,14 +391,22 @@ class image_cache_t {
     std::sort(idle.begin(), idle.end(), [] (auto& a, auto& b) {
       return a->second.used > b->second.used;
     });
-    size_t kept = 0;
+    size_t kept = 0, dropped = 0;
+    std::string names;
     for (auto it : idle) {
       size_t b = it->second.image->bytes();
-      if (kept + b <= peak_in_use)
+      if (kept + b <= peak_in_use) {
         kept += b;
-      else
-        entries.erase(it);
+        continue;
+      }
+      dropped += b;
+      names += " " + it->first;
+      entries.erase(it);
     }
+    if (!names.empty())
+      LOGI("workspace-wallpaper: ", who, ": cache dropped ", dropped >> 10,
+           " KiB; in use ", in_use >> 10, ", peak ", peak_in_use >> 10,
+           ", idle kept ", kept >> 10, ":", names);
   }
 
   // Join the workers (a decode in progress finishes first) and drop
@@ -886,7 +896,7 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t,
     }
     pending.reset();
     recompute_all();
-    cache.trim();
+    cache.trim(who);
   }
 
   // Nodes for grid `g`, each starting with what the same cell showed

@@ -176,6 +176,9 @@
 #                   is checked against the disk (a guard on the cache:
 #                   stock draws it new too, and fails only for want of the
 #                   decode line)
+#   wallpaper-trim  a cache pass that drops images logs one line: the
+#                   KiB dropped, in use, peak and kept, and the files
+#                   (stock never logs a drop)
 #   wallpaper-async the desk keeps answering while images decode: a request
 #                   sent right after a set that starts a decode is answered
 #                   in under half the time that decode takes (hwdp W5; a
@@ -2114,6 +2117,29 @@ session_wallcache() {
   _px=$(_ws_px 1 0)
   [ "$_px" = "255 255 0" ] && [ "$(_decodes)" = 3 ]
   check wallpaper-recut $? "(1,0) after the re-cut [$_px], decodes $(_decodes)"
+
+  # A drop is logged with its numbers (the instrument for the dock round
+  # trip). Three maps of four fresh 128x128 images (64 KiB each): while
+  # each pass lands both outputs hold the old map and the new, so the peak
+  # reaches 512 KiB; the third map's second landing leaves p and q (512)
+  # plus the five 64x64 files (80) idle, and the five, least recent, go.
+  for _m in p q s; do
+    for _i in 1 2 3 4; do ppm "$_w/$_m$_i.ppm" 128 128 "$_i$_i 0 0"; done
+    printf '%s\n' "0 0 ${_m}1.ppm" "1 0 ${_m}2.ppm" "0 1 ${_m}3.ppm" \
+      "1 1 ${_m}4.ppm" > "$_w/$_m.map"
+    ipc wayfire/set-config-options \
+      "{\"workspace-wallpaper/manifest\": \"$_w/$_m.map\"}" > /dev/null
+    sleep 0.5
+  done
+  _tl=$(grep 'workspace-wallpaper: .*: cache dropped' "$S/wf.log" \
+    | sed 's/.*: cache dropped/dropped/')
+  _tn=$(printf '%s\n' "$_tl" | sed 's/.*://' | tr ' ' '\n' \
+    | sed -n 's|.*/||p' | sort | tr '\n' ' ')
+  [ "$(printf '%s\n' "$_tl" | grep -c .)" = 1 ] &&
+    [ "${_tl%%:*}" = "dropped 80 KiB; in use 256, peak 512, idle kept 512" ] &&
+    [ "$_tn" = "b.ppm g.ppm m.ppm r.ppm w.ppm " ]
+  check wallpaper-trim $? "drop lines [$_tl], files [$_tn] (want one: 80
+    KiB of b g m r w; in use 256, peak 512, idle kept 512)"
 
   # The desk keeps drawing while images decode (hwdp W5): a request sent
   # right after the set is answered long before the decode it started
