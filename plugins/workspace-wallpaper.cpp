@@ -370,13 +370,31 @@ class image_cache_t {
     }
   }
 
+  // A pass that finished asks for a trim, which runs once the event loop
+  // is idle: after every output has taken its pass for the same change. Run
+  // at once, the first output to finish (one whose images were all cached)
+  // trimmed while the others had not asked yet, so the desk they were about
+  // to show looked idle and lost to the one just left (a redock re-decoded
+  // 7 of its 8 external slices).
+  void request_trim() {
+    if (!idle_trim_set) {
+      idle_trim.set_callback([this] { trim(); });
+      idle_trim_set = true;
+    }
+    idle_trim.run_once();
+  }
+
+ private:
+  wf::wl_idle_call idle_trim;
+  bool idle_trim_set = false;
+
   // Forget what no instance draws, past the bound in the header. An
   // instance holds what it is gathering, so nothing it waits on goes. A
   // failure is kept (it is a path, not a texture), so a broken file is not
   // decoded again on every landing. A pass that drops anything says so in
   // one line, with the numbers that decided it (KiB) and what went: a drop
   // is a decode the next desk change pays for.
-  void trim(const std::string& who) {
+  void trim() {
     size_t in_use = 0;
     std::vector<std::map<std::string, entry_t>::iterator> idle;
     for (auto it = entries.begin(); it != entries.end(); ++it) {
@@ -404,14 +422,16 @@ class image_cache_t {
       entries.erase(it);
     }
     if (!names.empty())
-      LOGI("workspace-wallpaper: ", who, ": cache dropped ", dropped >> 10,
+      LOGI("workspace-wallpaper: cache dropped ", dropped >> 10,
            " KiB; in use ", in_use >> 10, ", peak ", peak_in_use >> 10,
            ", idle kept ", kept >> 10, ":", names);
   }
 
+ public:
   // Join the workers (a decode in progress finishes first) and drop
   // everything: the last instance's fini, before the .so can go.
   void shutdown() {
+    idle_trim.disconnect();
     {
       std::lock_guard<std::mutex> lk(mu);
       stopping = true;
@@ -896,7 +916,7 @@ class wayfire_workspace_wallpaper : public wf::per_output_plugin_instance_t,
     }
     pending.reset();
     recompute_all();
-    cache.trim(who);
+    cache.request_trim();
   }
 
   // Nodes for grid `g`, each starting with what the same cell showed

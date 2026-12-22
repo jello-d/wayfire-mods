@@ -179,6 +179,10 @@
 #   wallpaper-trim  a cache pass that drops images logs one line: the
 #                   KiB dropped, in use, peak and kept, and the files
 #                   (stock never logs a drop)
+#   wallpaper-dock  a dock round trip after the first dock decodes and
+#                   drops nothing: nested, real output removal and arrival
+#                   (stock trimmed as the first output finished, before the
+#                   rest asked, and a redock re-decoded 7 of 8 slices)
 #   wallpaper-async the desk keeps answering while images decode: a request
 #                   sent right after a set that starts a decode is answered
 #                   in under half the time that decode takes (hwdp W5; a
@@ -2118,12 +2122,11 @@ session_wallcache() {
   [ "$_px" = "255 255 0" ] && [ "$(_decodes)" = 3 ]
   check wallpaper-recut $? "(1,0) after the re-cut [$_px], decodes $(_decodes)"
 
-  # A drop is logged with its numbers (the instrument for the dock round
-  # trip). Three maps of four fresh 128x128 images (64 KiB each): while
-  # each pass lands both outputs hold the old map and the new, so the peak
-  # reaches 512 KiB; the third map's second landing leaves p and q (512)
-  # plus the five 64x64 files (80) idle, and the five, least recent, go.
-  for _m in p q s; do
+  # A drop is logged with its numbers. Two maps of four fresh 128x128
+  # images (64 KiB each): the trim runs once both outputs have landed a
+  # map, so the peak is one map, 256 KiB; after the second, p (256) and
+  # the five 64x64 files (80) are idle, and the five, least recent, go.
+  for _m in p q; do
     for _i in 1 2 3 4; do ppm "$_w/$_m$_i.ppm" 128 128 "$_i$_i 0 0"; done
     printf '%s\n' "0 0 ${_m}1.ppm" "1 0 ${_m}2.ppm" "0 1 ${_m}3.ppm" \
       "1 1 ${_m}4.ppm" > "$_w/$_m.map"
@@ -2131,15 +2134,15 @@ session_wallcache() {
       "{\"workspace-wallpaper/manifest\": \"$_w/$_m.map\"}" > /dev/null
     sleep 0.5
   done
-  _tl=$(grep 'workspace-wallpaper: .*: cache dropped' "$S/wf.log" \
+  _tl=$(grep 'workspace-wallpaper: cache dropped' "$S/wf.log" \
     | sed 's/.*: cache dropped/dropped/')
   _tn=$(printf '%s\n' "$_tl" | sed 's/.*://' | tr ' ' '\n' \
     | sed -n 's|.*/||p' | sort | tr '\n' ' ')
   [ "$(printf '%s\n' "$_tl" | grep -c .)" = 1 ] &&
-    [ "${_tl%%:*}" = "dropped 80 KiB; in use 256, peak 512, idle kept 512" ] &&
+    [ "${_tl%%:*}" = "dropped 80 KiB; in use 256, peak 256, idle kept 256" ] &&
     [ "$_tn" = "b.ppm g.ppm m.ppm r.ppm w.ppm " ]
   check wallpaper-trim $? "drop lines [$_tl], files [$_tn] (want one: 80
-    KiB of b g m r w; in use 256, peak 512, idle kept 512)"
+    KiB of b g m r w; in use 256, peak 256, idle kept 256)"
 
   # The desk keeps drawing while images decode (hwdp W5): a request sent
   # right after the set is answered long before the decode it started
@@ -2197,6 +2200,93 @@ open(sys.argv[1], "wb").write(b"\x89PNG\r\n\x1a\n"
     image held 4000 ms at open (want ~2000: waited, and bounded), then
     the centre once it landed [$_px]"
   _live_stop
+}
+
+# --- wallpaper-dock: a dock round trip costs no decode ---------------------
+# dragonfly's desks at 1/5: undocked 3x4 of eDP slices, docked 2x2 of
+# eDP, DP-9 and DP-7 slices, in a nested wayfire (wayland backend, gles2 on
+# the render node) whose outputs come and go for real (stipc). A replugged
+# output gets a new name, so the map names every name the role may take.
+session_walldock() {
+  _rn=
+  for _n in /dev/dri/renderD*; do
+    [ -r "$_n" ] && [ -w "$_n" ] && { _rn=$_n; break; }
+  done
+  [ -n "$_rn" ] || { printf '  skip wallpaper-dock: no usable render node\n'
+    return; }
+  _w=$T/walld; mkdir -p "$_w"; : > "$_w/u.map"; : > "$_w/d.map"
+  _i=0
+  for _x in 0 1 2; do for _y in 0 1 2 3; do
+    _i=$((_i + 1)); ppm "$_w/u$_i.ppm" 576 360 "$_i 0 90"
+    echo "$_x $_y WL-1 $_w/u$_i.ppm" >> "$_w/u.map"
+  done; done
+  for _x in 0 1; do for _y in 0 1; do
+    _i=$((_i + 1)); _c="$_i 9 90"
+    ppm "$_w/e$_x$_y.ppm" 576 360 "$_c"; ppm "$_w/n$_x$_y.ppm" 512 288 "$_c"
+    ppm "$_w/p$_x$_y.ppm" 432 768 "$_c"
+    echo "$_x $_y WL-1 $_w/e$_x$_y.ppm" >> "$_w/d.map"
+    for _o in 2 3 4 5 6 7; do
+      _f=n; [ $((_o % 2)) = 1 ] && _f=p
+      echo "$_x $_y WL-$_o $_w/$_f$_x$_y.ppm" >> "$_w/d.map"
+    done
+  done; done
+  printf '%s\n' '[core]' 'plugins = ipc ipc-rules' 'xwayland = false' '' \
+    '[output:HEADLESS-1]' 'mode = 1280x720@60000' > "$T/walldp.ini"
+  WLR_RENDER_DRM_DEVICE=$_rn start_wayfire "$T/s27" "$T/walldp.ini" 1
+  printf '%s\n' '[core]' "plugins = ipc ipc-rules stipc preserve-output \
+wsync vswitch workspace-wallpaper" 'xwayland = false' 'vwidth = 3' \
+    'vheight = 4' '' '[workspace-wallpaper]' "manifest = $_w/u.map" \
+    > "$T/walldn.ini"
+  _nsock=$S/nested.sock
+  env -u DISPLAY -u WAYFIRE_SOCKET XDG_RUNTIME_DIR="$RUN" \
+    WAYLAND_DISPLAY="$WLD" WLR_BACKENDS=wayland WLR_WL_OUTPUTS=1 \
+    WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE="$_rn" \
+    WLR_LIBINPUT_NO_DEVICES=1 _WAYFIRE_SOCKET="$_nsock" \
+    XDG_DATA_HOME="$T/data" \
+    "$P/bin/wayfire" -c "$T/walldn.ini" > "$S/nested.log" 2>&1 &
+  _np=$!
+  _q() { timeout 5 python3 -I "$HERE/test/live-ipc" "$_nsock" "$@" \
+    2>/dev/null; }
+  _outs() { _q window-rules/list-outputs \
+    | jpy "' '.join(sorted(o['name'] for o in d))"; }
+  _lines() { grep -E 'workspace-wallpaper: .*(decoded|cache dropped)' \
+    "$S/nested.log" | sed 's/.*workspace-wallpaper: //' \
+    | sed 's/ in [0-9]* ms//; s/:.*dropped/: dropped/' | cut -c1-60; }
+  _i=0; _o=
+  until [ "$_o" = WL-1 ] || [ "$_i" -ge 50 ]; do
+    _i=$((_i + 1)); sleep 0.2; _o=$(_outs || :)
+  done
+  _set() {   # <w> <h> <map>
+    _q wayfire/set-config-options "{\"core/vwidth\": $1, \"core/vheight\":
+      $2, \"workspace-wallpaper/manifest\": \"$3\"}" > /dev/null
+  }
+  _dock() {
+    _q stipc/create_wayland_output > /dev/null; sleep 0.3
+    _q stipc/create_wayland_output > /dev/null; sleep 1
+    _set 2 2 "$_w/d.map"; sleep 1.5
+  }
+  _dock
+  _d1=$(_lines | tr '\n' ';'); _n1=$(_lines | wc -l)
+  _o1=$(_outs || :)
+  for _o in $_o1; do
+    [ "$_o" = WL-1 ] || { _q stipc/destroy_wayland_output \
+      "{\"output\": \"$_o\"}" > /dev/null; sleep 0.9; }
+  done
+  _set 3 4 "$_w/u.map"; sleep 1.5
+  _o2=$(_outs || :)
+  _dock
+  _o3=$(_outs || :)
+  _rt=$(_lines | sed "1,${_n1}d" | tr '\n' ';')
+  _ok=1
+  [ "$(printf '%s' "$_d1" | grep -o 'decoded 4 of 4' | wc -l)" = 3 ] &&
+    [ "$_o2" = WL-1 ] && [ "$(echo $_o3 | wc -w)" = 3 ] &&
+    [ -z "$_rt" ] && _ok=0
+  check wallpaper-dock "$_ok" "first dock [$_d1] (want three 4 of 4),
+    outputs [$_o1] [$_o2] [$_o3]; the round trip after it [$_rt] (want
+    nothing decoded, nothing dropped)"
+  kill "$_np" 2>/dev/null; _bp=$WF_PID
+  _live_stop
+  sleep 0.5; kill -KILL "$_np" "$_bp" 2>/dev/null || :
 }
 
 # --- filters-output: a view shader outlives its output (hwdp W4) ----------
@@ -3057,6 +3147,7 @@ session_annograd
 session_wallslice
 session_wallcache
 session_wallfirst
+session_walldock
 session_filtersout
 session_capteardown
 session_names
