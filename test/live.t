@@ -2532,13 +2532,41 @@ key_view_ws() {
     < 1280 and 0 <= v['geometry']['y'] < 720 else 'out') for v in d
     if v['app-id'] == '$1')"
 }
+# thumb_boxes SHOT: each column-run blob of bright pixels (min > 150) in a
+# grim shot as x0,y0-x1,y1:N, N of its 21x21 samples off the outputs.
+thumb_boxes() {
+  python3 -I -c 'import json, sys
+d = open(sys.argv[1], "rb").read().split(b"\n", 3)
+w, h = map(int, d[1].split()); px = d[3]
+outs = [o["geometry"] for o in json.load(open(sys.argv[2]))]
+def bright(x, y):
+    return min(px[(y * w + x) * 3:(y * w + x) * 3 + 3]) > 150
+cols = [[y for y in range(h) if bright(x, y)] for x in range(w)]
+boxes, run = [], []
+for x in range(w + 1):
+    if x < w and cols[x]:
+        run.append(x)
+    elif run:
+        ys = [y for c in run for y in cols[c]]
+        boxes.append((run[0], min(ys), run[-1], max(ys))); run = []
+def on(x, y):
+    return any(o["x"] <= x < o["x"] + o["width"] and
+               o["y"] <= y < o["y"] + o["height"] for o in outs)
+for x0, y0, x1, y1 in boxes:
+    off = sum(1 for a in range(21) for b in range(21)
+              if not on(x0 + (x1 - x0) * a / 20, y0 + (y1 - y0) * b / 20))
+    print("%d,%d-%d,%d:%d" % (x0, y0, x1, y1, off))' "$1" \
+    "$S/outputs.json" | tr '\n' ' '
+}
+
 # session_atlasfit: the docked dragonfly desk at 1/5 scale (eDP-1 under
 # DP-9, DP-7 portrait to the right; union 1008x843, mostly no panel), 2x2.
 # The wall goes in the largest grid lying wholly on panels: the band x
 # 64..1008, y 195..768 over all three allows 330.6px cells, so the grid is
 # x 195.4..876.6, y 195..768, and cell (0,0) maps its desk at 0.328.
 # Stock fits the grid to the union, half of it where no panel is. The ring
-# (ring-fit) takes its grid from the same covered rectangles.
+# (ring-fit) and the switcher (switch-fit) take theirs from the same
+# covered rectangles.
 session_atlasfit() {
   _w=$T/atlasfit; mkdir -p "$_w"; : > "$_w/map"
   ppm "$_w/blue.ppm" 64 36 "40 40 200"
@@ -2609,36 +2637,17 @@ print(" ".join(map(str, runs)) or "none")' "$S/fit.ppm")
   # (lit 255 or dimmed 179, the selection frame included) must lie wholly
   # on the outputs, sampled 21x21 against list-outputs. Stock lays the grid
   # over the union and the left thumbnail runs into the void beside DP-9.
+  _fitv=
   for _n in 1 2; do
     client fit$_n foot -c "$T/foot.ini" -o colors.background=ffffff \
       -T same --app-id "fit$_n" sleep 600
     _v=$(wait_view "v['app-id'] == 'fit$_n'" | jpy "d['id']")
     place "$_v" 20 20 500 300
+    _fitv="$_fitv $_v"
   done
   sleep 0.3
   ipc atlas/ring '{}' > /dev/null; sleep 0.6; key_shot ring
-  _thumbs=$(python3 -I -c 'import json, sys
-d = open(sys.argv[1], "rb").read().split(b"\n", 3)
-w, h = map(int, d[1].split()); px = d[3]
-outs = [o["geometry"] for o in json.load(open(sys.argv[2]))]
-def bright(x, y):
-    return min(px[(y * w + x) * 3:(y * w + x) * 3 + 3]) > 150
-cols = [[y for y in range(h) if bright(x, y)] for x in range(w)]
-boxes, run = [], []
-for x in range(w + 1):
-    if x < w and cols[x]:
-        run.append(x)
-    elif run:
-        ys = [y for c in run for y in cols[c]]
-        boxes.append((run[0], min(ys), run[-1], max(ys))); run = []
-def on(x, y):
-    return any(o["x"] <= x < o["x"] + o["width"] and
-               o["y"] <= y < o["y"] + o["height"] for o in outs)
-for x0, y0, x1, y1 in boxes:
-    off = sum(1 for a in range(21) for b in range(21)
-              if not on(x0 + (x1 - x0) * a / 20, y0 + (y1 - y0) * b / 20))
-    print("%d,%d-%d,%d:%d" % (x0, y0, x1, y1, off))' "$S/ring.ppm" \
-    "$S/outputs.json" | tr '\n' ' ')
+  _thumbs=$(thumb_boxes "$S/ring.ppm")
   set -- $_thumbs
   _ok=1
   if [ "$#" = 2 ]; then
@@ -2650,6 +2659,25 @@ for x0, y0, x1, y1 in boxes:
   [ "$_ok" = 1 ]
   check ring-fit $? "thumbnail boxes x0,y0-x1,y1:samples off the outputs
     [$_thumbs] (want two, each wider than 300, 0 off)"
+  # The switcher on the same desk, both windows made tall (300x700, put at
+  # y -300 so their centres, the switcher's membership test, stay on
+  # HEADLESS-1). The centre slot fits a window into 30% x 62% of its area,
+  # the wing beside it is dimmed (179, still bright). Stock centres on the
+  # union and the centre window reaches above DP-9 and left of DP-7, where
+  # no panel is.
+  ring_key KEY_ESC; sleep 0.3
+  for _v in $_fitv; do place "$_v" 20 -300 300 700; done
+  sleep 0.3
+  ipc atlas/switch '{}' > /dev/null; sleep 0.6; key_shot switch
+  _thumbs=$(thumb_boxes "$S/switch.ppm")
+  set -- $_thumbs
+  _ok=1
+  if [ "$#" = 2 ]; then
+    for _t in "$@"; do [ "${_t##*:}" = 0 ] || _ok=0; done
+  else _ok=0; fi
+  [ "$_ok" = 1 ]
+  check switch-fit $? "slot boxes x0,y0-x1,y1:samples off the outputs
+    [$_thumbs] (want two, 0 off)"
   _live_stop
 }
 

@@ -6,6 +6,7 @@
 // this first cut.
 
 #include "global-switcher.hpp"
+#include "wall-fit.hpp"
 #include "../global-wset.hpp"
 
 #include <algorithm>
@@ -55,6 +56,47 @@ wf::geometry_t outputs_union()
     }
 
     return u;
+}
+
+// The area the slots lay out in: of the rectangles lying wholly on outputs
+// (wall-fit.hpp), the one where the centre slot (30% x 62% of it) shows the
+// windows largest, summed over every window it may centre, fit_centered's way
+// (aspect kept, never above 1x); the covered area breaks a tie. Taken once at
+// start, so cycling never moves the frame. One output, or outputs making a
+// rectangle: the whole union, as before.
+wf::geometry_t switch_area(const std::vector<placed_view_t>& views)
+{
+    std::vector<fit_rect_t> outs;
+    for (auto *wo : wf::get_core().output_layout->get_outputs())
+    {
+        auto g = wo->get_layout_geometry();
+        outs.push_back({g.x, g.y, g.width, g.height});
+    }
+
+    auto r = best_covered(outs, [&] (double w, double h)
+    {
+        double mw = w * 0.30;
+        double mh = h * 0.62;
+        double area = 0;
+        for (auto& pv : views)
+        {
+            double bw = pv.box.width;
+            double bh = pv.box.height;
+            if ((bw > 0) && (bh > 0))
+            {
+                double sc = std::min({mw / bw, mh / bh, 1.0});
+                area += bw * bh * sc * sc;
+            }
+        }
+
+        return area + 1e-9 * w * h;
+    });
+    if ((r.w <= 0) || (r.h <= 0))
+    {
+        return outputs_union();
+    }
+
+    return {r.x, r.y, r.w, r.h};
 }
 
 // Fit a vw x vh box into an mw x mh box centred at (cx, cy), preserving aspect
@@ -217,6 +259,7 @@ class global_switcher_t::impl
     std::vector<placed_view_t> views;   // MRU order, [0] = most recent
     int cursor = 0;
     std::shared_ptr<switcher_node_t> node;
+    wf::geometry_t area{0, 0, 0, 0};   // switch_area at start
 
     impl(bool all, wf::color_t bg, double ib) :
         all_ws(all), background(bg), inactive_brightness(ib)
@@ -247,6 +290,7 @@ class global_switcher_t::impl
         // could land one past: an off-by-one to confirm on the box.
         cursor = (views.size() > 1) ? 1 : 0;
 
+        area = switch_area(views);
         node = std::make_shared<switcher_node_t>(background,
             inactive_brightness);
         arrange();
@@ -292,11 +336,11 @@ class global_switcher_t::impl
   private:
     // Rebuild the (up to) three visible slots from the cursor. Centre is the
     // cursor window; the wings are its ring neighbours, dimmed. Slot rectangles
-    // are in global layout coordinates, so on three portrait panels the centre
-    // lands on the middle monitor and the wings toward the side monitors.
+    // are in global layout coordinates within `area`, so on three portrait
+    // panels the centre lands on the middle one, the wings toward the sides.
     void arrange()
     {
-        auto u = outputs_union();
+        auto u = area;
         int n  = (int)views.size();
         int cx = u.x + u.width / 2;
         int cy = u.y + u.height / 2;
