@@ -199,6 +199,11 @@
 #   stacking-parked views sent to a set no output shows (as preserve-output
 #                   parks an unplugged output's) are read in order, and
 #                   one set orders both sets: two layers rewritten
+#   stacking-event  one stacking-changed# event per set that changed: a
+#                   core raise, a set and an unmap inside the parked set
+#                   (whose updates never reach the scene root), a move
+#                   (both sets); none for a no-op set (the old plugin
+#                   sends none; the vanished-set event is not checked)
 #   wallpaper-first-frame at startup the first wallpaper is waited for, so
 #                   a login's first frame has it (async there would show
 #                   the background colour first: a blip at every login),
@@ -2059,6 +2064,7 @@ session_stacking() {
     _n=${_c%%:*}
     client "st$_n" foot -c "$T/foot.ini" -o "colors.background=${_c#*:}" \
       --app-id "st-$_n" sleep 600
+    eval "_p$_n=$!"
     _v=$(wait_view "v['app-id'] == 'st-$_n'" | jpy "d['id']")
     place "$_v" 200 150 400 300
     eval "_$_n=$_v"; _sid="$_sid $_v"; sleep 0.3
@@ -2113,6 +2119,52 @@ session_stacking() {
     [ "$_h1" = "$_w $_g" ] && [ "$_rep" = 2 ] && [ "$_px" = "0 255 0" ]
   check stacking-parked $? "parked set [$_p0] (want B R) -> [$_p1] (want
     R B), shown set [$_h1] (want W G), layers $_rep (want 2), top [$_px]"
+
+  # Events: one per set whose order changed, none for a no-op. A core raise
+  # (heard at the scene root); inside the parked set, which the root never
+  # hears, a set and an unmap; a move between sets (both sets, once each).
+  _ev=$S/stacking-events
+  ( exec python3 -I "$HERE/test/live-ipc" "$SOCK" --watch \
+    stacking-changed# 0 > "$_ev" 2>&1 ) &
+  _evp=$!
+  _i=0
+  while [ "$_i" -lt 50 ] && ! grep -q '^watching' "$_ev"; do
+    _i=$((_i + 1)); sleep 0.1
+  done
+  _seen() { grep -c '^{' "$_ev" || :; }
+  _evs() {   # the events after the first $1, one output:[views] per line
+    grep '^{' "$_ev" | tail -n +$(($1 + 1)) | python3 -I -c 'import json
+import sys
+for line in sys.stdin:
+    d = json.loads(line)
+    print("%s:%s" % (d["output"], " ".join(map(str, d["views"]))))'
+  }
+  _step() {   # <ipc method> <json>: run it, print the events it caused
+    _n0=$(_seen)
+    _r=$(ipc "$1" "$2" | jpy "'' if d.get('result') == 'ok' else d")
+    [ -z "$_r" ] || printf 'REFUSED %s\n' "$_r"
+    sleep 0.4; _evs "$_n0"
+  }
+  _e1=$(_step wm-actions/bring-to-front \
+    "{\"view_id\": $_w, \"state\": true}")
+  _e2=$(_step stacking/set "{\"views\": [$_g, $_w]}")
+  _e3=$(_step stacking/set "{\"views\": [$_b, $_r]}")
+  _e4=$(_step wsets/send-view-to-wset \
+    "{\"view-id\": $_w, \"wset-index\": 9}")
+  _k4=$(_stk None)
+  _n0=$(_seen); kill "$_pb" 2>/dev/null; sleep 0.6; _e5=$(_evs "$_n0")
+  _k5=$(_stk None)
+  _get=$(ipc stacking/get | jpy "d.get('event')")
+  kill "$_evp" 2>/dev/null || :
+  _w4=$(printf 'HEADLESS-1:%s\nNone:%s' "$_g" "$_k4")
+  [ "$_e1" = "HEADLESS-1:$_g $_w" ] && [ -z "$_e2" ] &&
+    [ "$_e3" = "None:$_b $_r" ] && [ "$_e4" = "$_w4" ] &&
+    [ "$_e5" = "None:$_k5" ] && [ "$_k5" = "$_r $_w" ] &&
+    [ "$_get" = 'stacking-changed#' ]
+  check stacking-event $? "raise W [$_e1] (want G W); no-op set [$_e2]
+    (want none); parked set [$_e3] (want B R); W to the parked set
+    [$(printf '%s' "$_e4" | tr '\n' ';')] (want G; $_k4); unmap B [$_e5]
+    (want R W); get names [$_get]"
   _live_stop
 }
 

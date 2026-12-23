@@ -6,7 +6,8 @@
 // no read of the order at all.
 //
 //   stacking/get {}  ->  { "wsets": [ { "index", "output-id", "output",
-//                                       "views": [ids BOTTOM to top] } ] }
+//                                       "views": [ids BOTTOM to top] } ],
+//                          "event": "stacking-changed#" }
 //
 // EVERY workspace set, including one parked with no output: preserve-output
 // holds an unplugged output's windows in a set whose node is out of the
@@ -29,6 +30,17 @@
 // skipped and named. FOCUS IS NEVER TOUCHED: follow-focus acts on pointer
 // motion only, so nothing refocuses until the pointer moves. Refusals carry a
 // code (bad-request), as the activation methods do.
+//
+// EVENTS, through ipc-rules (window-rules/events/watch, "stacking-changed#"
+// listed or no list at all): one per set whose get entry changed, the entry
+// itself plus "event", coalesced to one pass per loop iteration. A set that
+// is gone is sent once with no views and no output. Wayfire has no restack
+// signal, but every raise, map, move or park rewrites a child list and
+// every such update in the scene reaches the root, which is heard; most
+// are not a restack (a popup, an overlay) and the diff drops them. A parked
+// set's updates stop at its detached root, so map, unmap and our own set
+// are heard directly too. get names the event, so a reader knows to expect
+// it; without ipc-rules none is sent.
 #include <wayfire/plugin.hpp>
 #include <wayfire/core.hpp>
 #include <wayfire/output.hpp>
@@ -40,11 +52,25 @@
 #include <wayfire/plugins/common/shared-core-data.hpp>
 #include <wayfire/plugins/ipc/ipc-helpers.hpp>
 #include <wayfire/plugins/ipc/ipc-method-repository.hpp>
+#include <wayfire/signal-definitions.hpp>
+#include <wayfire/util.hpp>
 #include <algorithm>
 #include <map>
 #include <set>
 #include <utility>
 #include <vector>
+
+// ipc-rules' custom-event signal, as its ipc-rules-common.hpp declares it.
+// That header includes wayfire's build-tree config.h, so a plugin built
+// out of tree cannot include it; live.t's stacking-event check fails if
+// this copy stops matching (no event arrives).
+namespace wf::ipc_rules::detail
+{
+struct custom_event_signal_t
+{
+  wf::json_t data;
+};
+}
 
 namespace
 {
@@ -88,6 +114,54 @@ wf::json_t refuse(const std::string& msg)
   r["code"] = "bad-request";
   return r;
 }
+
+const char *EVENT = "stacking-changed#";
+
+// Every set, in get_all() order, each as one get entry.
+std::vector<wf::json_t> read_all()
+{
+  std::vector<wf::json_t> out;
+  for (auto wset : wf::workspace_set_t::get_all())
+  {
+    std::vector<std::pair<decltype(path_of(nullptr)), uint32_t>> vs;
+    for (auto& v : wset->get_views(wf::WSET_MAPPED_ONLY))
+    {
+      if (stackable(v))
+      {
+        vs.push_back({path_of(v->get_root_node().get()), v->get_id()});
+      }
+    }
+
+    // Bottom first: the highest path (furthest back) leads.
+    std::sort(vs.begin(), vs.end(), [] (auto& a, auto& b)
+    {
+      return a.first > b.first;
+    });
+    wf::json_t ids = wf::json_t::array();
+    for (auto& [p, id] : vs)
+    {
+      ids.append((int64_t)id);
+    }
+
+    wf::json_t s;
+    s["index"] = (int64_t)wset->get_index();
+    auto *o = wset->get_attached_output();
+    if (o)
+    {
+      s["output-id"] = (int64_t)o->get_id();
+      s["output"]    = std::string(o->handle->name);
+    } else
+    {
+      s["output-id"] = wf::json_t::null();
+      s["output"]    = wf::json_t::null();
+    }
+
+    s["views"] = ids;
+    out.push_back(s);
+  }
+
+  return out;
+}
 }
 
 class stacking_t : public wf::plugin_interface_t
@@ -97,51 +171,18 @@ class stacking_t : public wf::plugin_interface_t
   wf::ipc::method_callback get = [] (wf::json_t)
   {
     wf::json_t sets = wf::json_t::array();
-    for (auto wset : wf::workspace_set_t::get_all())
+    for (auto& s : read_all())
     {
-      std::vector<std::pair<decltype(path_of(nullptr)), uint32_t>> vs;
-      for (auto& v : wset->get_views(wf::WSET_MAPPED_ONLY))
-      {
-        if (stackable(v))
-        {
-          vs.push_back({path_of(v->get_root_node().get()), v->get_id()});
-        }
-      }
-
-      // Bottom first: the highest path (furthest back) leads.
-      std::sort(vs.begin(), vs.end(), [] (auto& a, auto& b)
-      {
-        return a.first > b.first;
-      });
-      wf::json_t ids = wf::json_t::array();
-      for (auto& [p, id] : vs)
-      {
-        ids.append((int64_t)id);
-      }
-
-      wf::json_t s;
-      s["index"] = (int64_t)wset->get_index();
-      auto *o = wset->get_attached_output();
-      if (o)
-      {
-        s["output-id"] = (int64_t)o->get_id();
-        s["output"]    = std::string(o->handle->name);
-      } else
-      {
-        s["output-id"] = wf::json_t::null();
-        s["output"]    = wf::json_t::null();
-      }
-
-      s["views"] = ids;
       sets.append(s);
     }
 
     wf::json_t r = wf::ipc::json_ok();
     r["wsets"] = sets;
+    r["event"] = std::string(EVENT);
     return r;
   };
 
-  wf::ipc::method_callback set = [] (wf::json_t data)
+  wf::ipc::method_callback set = [=] (wf::json_t data)
   {
     if (!data.has_member("views") || !data["views"].is_array())
     {
@@ -216,6 +257,12 @@ class stacking_t : public wf::plugin_interface_t
       layers++;
     }
 
+    // A parked layer's update stops at its detached root: say so here.
+    if (layers)
+    {
+      changed();
+    }
+
     wf::json_t r = wf::ipc::json_ok();
     r["set"]     = placed;
     r["skipped"] = skipped;
@@ -224,14 +271,100 @@ class stacking_t : public wf::plugin_interface_t
   };
 
  public:
+  // Every raise, map, move and park rewrites some child list, and every
+  // child-list update in the scene reaches the root. Most are not a
+  // restack (a popup, an overlay): the diff in publish() drops those.
+  wf::signal::connection_t<wf::scene::root_node_update_signal> on_root =
+    [=] (wf::scene::root_node_update_signal *ev)
+  {
+    if (ev->flags & wf::scene::update_flag::CHILDREN_LIST)
+    {
+      changed();
+    }
+  };
+
+  // Inside a parked set nothing reaches the root.
+  wf::signal::connection_t<wf::view_mapped_signal> on_mapped =
+    [=] (wf::view_mapped_signal*) { changed(); };
+  wf::signal::connection_t<wf::view_unmapped_signal> on_unmapped =
+    [=] (wf::view_unmapped_signal*) { changed(); };
+
+  wf::wl_idle_call idle;
+  std::map<uint64_t, std::string> last;
+
+  void changed()
+  {
+    idle.run_once();
+  }
+
+  // Sent by ipc-rules to window-rules/events/watch clients that list the
+  // event or list none. Without ipc-rules loaded it goes nowhere.
+  void send_event(wf::json_t data)
+  {
+    data["event"] = std::string(EVENT);
+    wf::ipc_rules::detail::custom_event_signal_t ev;
+    ev.data = std::move(data);
+    ipc->emit(&ev);
+  }
+
+  // One event per set whose entry differs from the last one sent; a set
+  // that is gone is sent once with no views and no output.
+  void publish()
+  {
+    std::map<uint64_t, wf::json_t> now;
+    for (auto& s : read_all())
+    {
+      now[(uint64_t)s["index"].as_int64()] = s;
+    }
+
+    for (auto& [i, s] : last)
+    {
+      if (!now.count(i))
+      {
+        wf::json_t g;
+        g["index"]     = (int64_t)i;
+        g["output-id"] = wf::json_t::null();
+        g["output"]    = wf::json_t::null();
+        g["views"]     = wf::json_t::array();
+        send_event(g);
+      }
+    }
+
+    std::map<uint64_t, std::string> next;
+    for (auto& [i, s] : now)
+    {
+      next[i] = s.serialize();
+      if (!last.count(i) || (last[i] != next[i]))
+      {
+        send_event(s);
+      }
+    }
+
+    last = std::move(next);
+  }
+
+ public:
   void init() override
   {
+    idle.set_callback([=] { publish(); });
+    for (auto& s : read_all())
+    {
+      last[(uint64_t)s["index"].as_int64()] = s.serialize();
+    }
+
+    wf::get_core().scene()->connect(&on_root);
+    wf::get_core().connect(&on_mapped);
+    wf::get_core().connect(&on_unmapped);
     ipc->register_method("stacking/get", get);
     ipc->register_method("stacking/set", set);
   }
 
   void fini() override
   {
+    idle.disconnect();
+    on_root.disconnect();
+    on_mapped.disconnect();
+    on_unmapped.disconnect();
     ipc->unregister_method("stacking/get");
     ipc->unregister_method("stacking/set");
   }

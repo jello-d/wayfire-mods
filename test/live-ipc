@@ -2,7 +2,7 @@
 """live-ipc: one wayfire IPC call, for test/live.t.
 
 Usage: live-ipc <socket> <method> [json-data]
-       live-ipc <socket> --watch <event>
+       live-ipc <socket> --watch <event> [count]
 
 Prints the JSON reply on stdout. Exits 0 when a reply arrived (an error
 reply included: the caller judges it), 3 when the connection closed
@@ -14,6 +14,8 @@ uint32 length followed by that many bytes of JSON, both ways.
 "watching" once the subscription is acknowledged, then the first such
 event as JSON, and exits; 3 if the connection closes first. A caller
 waits for "watching" before causing the event, so it cannot be missed.
+With a count it prints that many events first; count 0 prints every one,
+one per line, until the connection closes (the caller kills it).
 """
 import json
 import socket
@@ -34,9 +36,9 @@ def call(path, method, data):
     return None if reply is None else json.loads(reply)
 
 
-def watch(path, event):
+def watch(path, event, count=1):
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(20)
+    sock.settimeout(20 if count else None)
     sock.connect(path)
     body = json.dumps({"method": "window-rules/events/watch",
                        "data": {"events": [event]}}).encode()
@@ -50,7 +52,9 @@ def watch(path, event):
         msg = json.loads(msg)
         if msg.get("event") == event:
             print(json.dumps(msg), flush=True)
-            return 0
+            count -= 1
+            if count == 0:
+                return 0
         if msg.get("result") == "ok":
             print("watching", flush=True)
 
@@ -69,8 +73,8 @@ def _read(sock, n):
 
 
 def main(argv):
-    if len(argv) == 4 and argv[2] == "--watch":
-        return watch(argv[1], argv[3])
+    if len(argv) in (4, 5) and argv[2] == "--watch":
+        return watch(argv[1], argv[3], int(argv[4]) if len(argv) == 5 else 1)
     if len(argv) not in (3, 4):
         print(__doc__.strip().splitlines()[2], file=sys.stderr)
         return 2
