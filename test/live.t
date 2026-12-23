@@ -2154,13 +2154,13 @@ for line in sys.stdin:
   _k4=$(_stk None)
   _n0=$(_seen); kill "$_pb" 2>/dev/null; sleep 0.6; _e5=$(_evs "$_n0")
   _k5=$(_stk None)
-  _get=$(ipc stacking/get | jpy "d.get('event')")
+  _get=$(ipc stacking/get | jpy "'%s/%s' % ('event' in d, d.get('events'))")
   kill "$_evp" 2>/dev/null || :
   _w4=$(printf 'HEADLESS-1:%s\nNone:%s' "$_g" "$_k4")
   [ "$_e1" = "HEADLESS-1:$_g $_w" ] && [ -z "$_e2" ] &&
     [ "$_e3" = "None:$_b $_r" ] && [ "$_e4" = "$_w4" ] &&
     [ "$_e5" = "None:$_k5" ] && [ "$_k5" = "$_r $_w" ] &&
-    [ "$_get" = 'stacking-changed#' ]
+    [ "$_get" = "False/['stacking-changed#']" ]
   check stacking-event $? "raise W [$_e1] (want G W); no-op set [$_e2]
     (want none); parked set [$_e3] (want B R); W to the parked set
     [$(printf '%s' "$_e4" | tr '\n' ';')] (want G; $_k4); unmap B [$_e5]

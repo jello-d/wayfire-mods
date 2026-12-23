@@ -7,7 +7,7 @@
 //
 //   stacking/get {}  ->  { "wsets": [ { "index", "output-id", "output",
 //                                       "views": [ids BOTTOM to top] } ],
-//                          "event": "stacking-changed#" }
+//                          "events": ["stacking-changed#"] }
 //
 // EVERY workspace set, including one parked with no output: preserve-output
 // holds an unplugged output's windows in a set whose node is out of the
@@ -39,8 +39,9 @@
 // every such update in the scene reaches the root, which is heard; most
 // are not a restack (a popup, an overlay) and the diff drops them. A parked
 // set's updates stop at its detached root, so map, unmap and our own set
-// are heard directly too. get names the event, so a reader knows to expect
-// it; without ipc-rules none is sent.
+// are heard directly too. get lists it under "events" (never a top-level
+// "event": pywayfire would take the reply for an event), so a reader knows
+// to expect it; without ipc-rules none is sent.
 #include <wayfire/plugin.hpp>
 #include <wayfire/core.hpp>
 #include <wayfire/output.hpp>
@@ -178,7 +179,11 @@ class stacking_t : public wf::plugin_interface_t
 
     wf::json_t r = wf::ipc::json_ok();
     r["wsets"] = sets;
-    r["event"] = std::string(EVENT);
+    // Never a top-level "event": pywayfire takes any message carrying one
+    // for an event and keeps waiting for the reply.
+    wf::json_t evs = wf::json_t::array();
+    evs.append(std::string(EVENT));
+    r["events"] = evs;
     return r;
   };
 
