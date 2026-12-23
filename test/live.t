@@ -188,6 +188,17 @@
 #                   in under half the time that decode takes (hwdp W5; a
 #                   decode on the compositor's thread holds the request
 #                   for all of it)
+#   stacking-get    four overlapping windows read back bottom to top in
+#                   map order, the top one's colour on screen (stock has
+#                   no read of stacking at all)
+#   stacking-set    one set reorders all four: read back exact, the new
+#                   top on screen, ONE layer rewritten, focus unmoved
+#   stacking-partial a partial list swaps only the views it names, into
+#                   the slots they held; a gone and a repeated id are
+#                   skipped and named, a bad request is coded
+#   stacking-parked views sent to a set no output shows (as preserve-output
+#                   parks an unplugged output's) are read in order, and
+#                   one set orders both sets: two layers rewritten
 #   wallpaper-first-frame at startup the first wallpaper is waited for, so
 #                   a login's first frame has it (async there would show
 #                   the background colour first: a blip at every login),
@@ -2033,6 +2044,78 @@ session_wallslice() {
   _live_stop
 }
 
+# --- stacking: read and write z-order over IPC (usher, dock changes) ------
+# Four foot windows, one colour each, stacked exactly over each other; the
+# pixel at their centre is the top one's.
+session_stacking() {
+  printf '%s\n' '[core]' \
+    'plugins = ipc ipc-rules stipc wm-actions wsets stacking' \
+    'xwayland = false' '' \
+    '[output:HEADLESS-1]' 'mode = 1280x720@60000' 'position = 0,0' \
+    > "$T/stacking.ini"
+  start_wayfire "$T/s28" "$T/stacking.ini" 1
+  _sid=
+  for _c in r:ff0000 g:00ff00 b:0000ff w:ffffff; do
+    _n=${_c%%:*}
+    client "st$_n" foot -c "$T/foot.ini" -o "colors.background=${_c#*:}" \
+      --app-id "st-$_n" sleep 600
+    _v=$(wait_view "v['app-id'] == 'st-$_n'" | jpy "d['id']")
+    place "$_v" 200 150 400 300
+    eval "_$_n=$_v"; _sid="$_sid $_v"; sleep 0.3
+  done
+  sleep 0.5
+  _stk() {   # the views of the set with output $1 (or null), bottom first
+    ipc stacking/get | jpy "' '.join(str(v) for w in d['wsets']
+      if w['output'] == ($1) for v in w['views'])"
+  }
+  _top() { pixel 400 300; }
+  _foc() { ipc window-rules/get-focused-view | jpy "d['info']['id']"; }
+  _want="$_r $_g $_b $_w"
+  _got=$(_stk "'HEADLESS-1'"); _px=$(_top)
+  [ "$_got" = "$_want" ] && [ "$_px" = "255 255 255" ]
+  check stacking-get $? "bottom to top [$_got] (want [$_want], map order),
+    top pixel [$_px] (want white)"
+
+  _f0=$(_foc)
+  _rep=$(ipc stacking/set "{\"views\": [$_w, $_b, $_r, $_g]}")
+  _l=$(printf '%s' "$_rep" | jpy "'%s/%s/%s' % (d.get('set'),
+    d.get('layers'), d.get('skipped'))")
+  _got=$(_stk "'HEADLESS-1'"); _px=$(_top); _f1=$(_foc)
+  [ "$_got" = "$_w $_b $_r $_g" ] && [ "$_px" = "0 255 0" ] &&
+    [ "$_l" = "4/1/[]" ] && [ "$_f1" = "$_f0" ]
+  check stacking-set $? "set W B R G: read [$_got], top [$_px] (want
+    green), set/layers/skipped $_l (want 4/1/[]), focus $_f0 -> $_f1"
+
+  # Partial: G and W trade the slots they hold (bottom and top); B and R
+  # stay. Then a gone id and a repeat are skipped, and a bad body coded.
+  ipc stacking/set "{\"views\": [$_g, $_w]}" > /dev/null
+  _got=$(_stk "'HEADLESS-1'"); _px=$(_top)
+  _sk=$(ipc stacking/set "{\"views\": [999999, $_r, $_r]}" \
+    | jpy "'%s/%s' % (d.get('set'), d.get('skipped'))")
+  _bad=$(ipc stacking/set '{}' | jpy "d.get('code')")
+  [ "$_got" = "$_g $_b $_r $_w" ] && [ "$_px" = "255 255 255" ] &&
+    [ "$_sk" = "1/[999999, $_r]" ] && [ "$_bad" = bad-request ]
+  check stacking-partial $? "set G W: read [$_got] (want G B R W), top
+    [$_px] (want white); gone and repeat: set/skipped $_sk; {} -> $_bad"
+
+  # Parked: B then R to set 9, which no output shows (its node is out of
+  # the scene, where WSET_SORT_STACKING finds nothing). One set covers both.
+  for _v in $_b $_r; do
+    ipc wsets/send-view-to-wset "{\"view-id\": $_v, \"wset-index\": 9}" \
+      > /dev/null
+  done
+  sleep 0.3
+  _p0=$(_stk None)
+  _rep=$(ipc stacking/set "{\"views\": [$_r, $_b, $_w, $_g]}" \
+    | jpy "d.get('layers')")
+  _p1=$(_stk None); _h1=$(_stk "'HEADLESS-1'"); _px=$(_top)
+  [ "$_p0" = "$_b $_r" ] && [ "$_p1" = "$_r $_b" ] &&
+    [ "$_h1" = "$_w $_g" ] && [ "$_rep" = 2 ] && [ "$_px" = "0 255 0" ]
+  check stacking-parked $? "parked set [$_p0] (want B R) -> [$_p1] (want
+    R B), shown set [$_h1] (want W G), layers $_rep (want 2), top [$_px]"
+  _live_stop
+}
+
 # --- wallpaper-cache: a desk change decodes only what is new (tackup TW3) --
 # _decodes / _grids: the plugin's own log lines so far, the instrument
 # every check here reads (stock prints neither, so each check fails there)
@@ -3148,6 +3231,7 @@ session_wallslice
 session_wallcache
 session_wallfirst
 session_walldock
+session_stacking
 session_filtersout
 session_capteardown
 session_names
