@@ -2,6 +2,12 @@
 # by each. `harness_init <name>` sets HERE (repo root), a scratch dir T (removed
 # on exit), and pass/fail/skip. The `_lib` marker means SOURCED, never
 # executed. POSIX sh; one with `sh test/<name>.t`, all with test/run.
+# THE JAIL: every test runs inside test/jail (bwrap: no host session,
+# display, bus, $HOME or network; test/jail.conf says what passes), never
+# loose on the box. Sourced at the top of each test, so `sh test/x.t` and
+# test/run both land here; TEST_JAILED says it is decided (no nesting).
+[ -n "${TEST_JAILED:-}" ] || exec "$(dirname "$0")/jail" sh "$0" "$@"
+
 harness_init() {   # <name>
   TEST_NAME=$1
   HERE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)

@@ -4,6 +4,8 @@
 # verify`, deliberately NOT here (it compiles the whole stack, heavy + network).
 set -eu
 _dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# One jail for the whole suite (test/jail; each test checks TEST_JAILED).
+[ -n "${TEST_JAILED:-}" ] || exec "$_dir/jail" sh "$0" "$@"
 _rc=0; _pass=0; _skip=0
 for _t in "$_dir"/*.t; do
   [ -f "$_t" ] || continue

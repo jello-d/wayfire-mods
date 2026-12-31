@@ -1,0 +1,3 @@
+test/jail  agent-tools  lib/test/jail
+  sha256 380e919a42e56db3571162f7b2ddef6d3fb653dd9c8ceda6ab72af4e4b260fed
+  mode exec
