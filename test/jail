@@ -63,7 +63,7 @@ _no() {
 _bad() { echo "jail: $*" >&2; exit 2; }
 
 _root() {   # -> the repo: the nearest directory above this file with .git
-  _d=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+  _d=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
   _r=$_d
   while [ "$_r" != / ]; do
     [ ! -e "$_r/.git" ] || { echo "$_r"; return 0; }
@@ -77,16 +77,20 @@ _root() {   # -> the repo: the nearest directory above this file with .git
 
 # _conf <file>: the directives as bwrap words in _ARGS; kept names in _KEEP.
 _conf() {
-  _n=0
-  [ -f "$1" ] || return 0
+  _n=0 _cf=$1
+  [ -f "$_cf" ] || return 0
   while IFS= read -r _l || [ -n "$_l" ]; do
     _n=$((_n + 1))
     _l=${_l%%#*}
-    set -f; set -- $_l; set +f
+    # Split into words ON PURPOSE (globbing off): a directive and its arg.
+    set -f
+    # shellcheck disable=SC2086
+    set -- $_l
+    set +f
     [ "$#" -gt 0 ] || continue
     [ "$#" = 2 ] || _bad "$_CONF:$_n: want 'DIRECTIVE ARG', not '$*'"
     _a=$2
-    case $_a in "~"|"~/"*) _a=$HOME${_a#"~"} ;; esac
+    case $_a in \~|\~/*) _a=$HOME${_a#\~} ;; esac
     case $1 in
       mask)   [ ! -d "$_a" ] || _ARGS="$_ARGS --tmpfs $_a" ;;
       ro)     [ -e "$_a" ] || _bad "$_CONF:$_n: ro $_a does not exist"
@@ -97,7 +101,7 @@ _conf() {
       keep)   _name "$_a"; _KEEP="$_KEEP $_a" ;;
       *)      _bad "$_CONF:$_n: unknown directive '$1'" ;;
     esac
-  done < "$1"
+  done < "$_cf"
 }
 
 _name() {   # <word>: a variable name, else an error naming the line
@@ -108,10 +112,14 @@ _name() {   # <word>: a variable name, else an error naming the line
 }
 
 _roenv() {   # <name>: bind each path listed in $name, read-only
-  _nm=$1
+  _nm=$1 _list=
   eval "_list=\${$_nm:-}"
   _IFS=$IFS; IFS=:
-  set -f; set -- $_list; set +f
+  # Split on ":" ON PURPOSE (globbing off): the list's paths.
+  set -f
+  # shellcheck disable=SC2086
+  set -- $_list
+  set +f
   IFS=$_IFS
   for _p in "$@"; do
     [ -n "$_p" ] || continue
@@ -149,6 +157,7 @@ _env() {
   _e=
   for _v in PATH HOME USER LOGNAME LANG TERM TZ SHELL $_KEEP \
             $(env | sed -n 's/^\(LC_[A-Z_]*\)=.*/\1/p'); do
+    _set='' _val=''
     eval "_set=\${$_v+y}"
     [ -n "$_set" ] || continue
     eval "_val=\$$_v"
@@ -178,7 +187,7 @@ if [ -z "$_PRINT" ]; then
   command -v bwrap >/dev/null 2>&1 || _no "bwrap not found"
 fi
 _repo=$(_root)
-_CONF=$_repo/test/jail.conf _ARGS= _KEEP=
+_CONF=$_repo/test/jail.conf _ARGS='' _KEEP=''
 _conf "$_CONF"
 _uid=$(id -u)
 _cwd=$(pwd -P)
