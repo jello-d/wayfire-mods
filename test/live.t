@@ -1503,7 +1503,7 @@ session_backoff() {
   wait_view "v['app-id'] == 'wfm-tick'" > /dev/null \
     || { check backoff-alive 1 "the redrawing window never mapped"
          _live_stop; return; }
-  _n() { wc -c < "$T/fail.count" 2>/dev/null || echo 0; }
+  _n() { wc -c 2>/dev/null < "$T/fail.count" || echo 0; }
   _q() { timeout 3 python3 -I "$HERE/test/live-ipc" "$SOCK" "$1" \
     > /dev/null 2>&1; }
   : > "$T/fail"; sleep 0.5
@@ -1565,7 +1565,7 @@ session_unplug() {
     2>/dev/null; }
   _outs() { _q "$_nsock" window-rules/list-outputs \
     | jpy "' '.join(o['name'] for o in d)"; }
-  _n() { wc -c < "$T/unplug.count" 2>/dev/null || echo 0; }
+  _n() { wc -c 2>/dev/null < "$T/unplug.count" || echo 0; }
   _i=0; _o=
   until [ "$_o" = "WL-1 WL-2" ]; do
     _i=$((_i + 1)); _o=$(_outs 2>/dev/null)
