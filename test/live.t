@@ -238,11 +238,18 @@ harness_init live
 P=${WFM_LIVE_PREFIX:-}
 [ -n "$P" ] || skip "set WFM_LIVE_PREFIX to a built prefix"
 [ -x "$P/bin/wayfire" ] || fail "no wayfire under $P"
-for _c in foot grim python3 wayland-info wayland-scanner cc pkg-config; do
-  command -v "$_c" >/dev/null 2>&1 || skip "needs $_c"
+for _c in foot grim python3 wayland-info wayland-scanner cc pkg-config \
+  wlr-randr; do
+  dep_need cmd "$_c"
 done
-python3 -c 'import gi; gi.require_version("Gtk", "3.0")' 2>/dev/null \
-  || skip "needs the GTK3 python bindings"
+dep_need gi Gtk-3.0
+dep_need file /usr/include/wayland-client.h
+dep_need file /usr/share/pkgconfig/wayland-protocols.pc
+# proto_skip <xml>: a protocol this wayland-protocols lacks (too old)
+proto_skip() {
+  dep_need file /usr/share/pkgconfig/wayland-protocols.pc
+  skip "needs $1 (a newer $DEP_PKG)"
+}
 
 WF_PID=; FOOT_PID=; DLG_PID=; SC_PID=; ENC_PID=; TICK_PID=; FAILS=0
 CTX_PIDS=
@@ -304,7 +311,7 @@ died() {
 build_secctx() {
   _x=$(pkg-config --variable=pkgdatadir wayland-protocols)
   _x=$_x/staging/security-context/security-context-v1.xml
-  [ -f "$_x" ] || skip "needs wayland-protocols with security-context-v1"
+  [ -f "$_x" ] || proto_skip security-context-v1
   wayland-scanner client-header "$_x" "$T/security-context-v1-client-protocol.h"
   wayland-scanner private-code "$_x" "$T/security-context-v1-protocol.c"
   # shellcheck disable=SC2046  # pkg-config output is a word list
@@ -320,7 +327,7 @@ build_capture() {
   for _x in ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1 \
             ext-image-capture-source/ext-image-capture-source-v1 \
             ext-image-copy-capture/ext-image-copy-capture-v1; do
-    [ -f "$_d/$_x.xml" ] || skip "needs wayland-protocols with ${_x#*/}"
+    [ -f "$_d/$_x.xml" ] || proto_skip "${_x#*/}"
     wayland-scanner client-header "$_d/$_x.xml" \
       "$T/${_x#*/}-client-protocol.h"
     wayland-scanner private-code "$_d/$_x.xml" "$T/${_x#*/}-protocol.c"
@@ -338,7 +345,7 @@ build_capture() {
 # build_capture_gbm <staging dir>: the same client WITH_GBM, for the GPU
 # session; absent (and that session skipped, loudly) without libgbm
 build_capture_gbm() {
-  pkg-config --exists gbm || return 0
+  dep_have file /usr/include/gbm.h || return 0
   _x=$(pkg-config --variable=pkgdatadir wayland-protocols)
   _x=$_x/stable/linux-dmabuf/linux-dmabuf-v1.xml
   [ -f "$_x" ] || return 0
@@ -361,7 +368,7 @@ build_activate() {
   for _x in "$_d/stable/xdg-shell/xdg-shell.xml" \
             "$_d/staging/xdg-activation/xdg-activation-v1.xml" \
             "$HERE/test/protocols/virtual-keyboard-unstable-v1.xml"; do
-    [ -f "$_x" ] || skip "needs $_x"
+    [ -f "$_x" ] || proto_skip "$_x"
     _n=$(basename "$_x" .xml)
     wayland-scanner client-header "$_x" "$T/$_n-client-protocol.h"
     wayland-scanner private-code "$_x" "$T/$_n-protocol.c"
@@ -379,7 +386,7 @@ build_inhibit() {
   _d=$(pkg-config --variable=pkgdatadir wayland-protocols)
   for _x in "$_d/stable/xdg-shell/xdg-shell.xml" \
             "$_d/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml"; do
-    [ -f "$_x" ] || skip "needs $_x"
+    [ -f "$_x" ] || proto_skip "$_x"
     _n=$(basename "$_x" .xml)
     wayland-scanner client-header "$_x" "$T/$_n-client-protocol.h"
     wayland-scanner private-code "$_x" "$T/$_n-protocol.c"
@@ -395,7 +402,7 @@ build_inhibit() {
 build_lagger() {
   _x=$(pkg-config --variable=pkgdatadir wayland-protocols)
   _x=$_x/stable/xdg-shell/xdg-shell.xml
-  [ -f "$_x" ] || skip "needs $_x"
+  [ -f "$_x" ] || proto_skip "$_x"
   [ -f "$T/xdg-shell-protocol.c" ] || {
     wayland-scanner client-header "$_x" "$T/xdg-shell-client-protocol.h"
     wayland-scanner private-code "$_x" "$T/xdg-shell-protocol.c"; }
@@ -421,7 +428,7 @@ build_failtest() {
 # reads a started stream with; absent (that check skipped, loudly) without
 # libpipewire's headers
 build_pwconsume() {
-  pkg-config --exists libpipewire-0.3 || return 0
+  dep_have file /usr/include/pipewire-0.3/pipewire/pipewire.h || return 0
   # shellcheck disable=SC2046  # pkg-config output is a word list
   cc -o "$T/pwconsume" "$HERE/test/live-pwconsume.c" \
     $(pkg-config --cflags --libs libpipewire-0.3) \
@@ -904,10 +911,11 @@ check_screen_capture() {
 check_xdpw() {
   _why=
   for _c in pipewire dbus-run-session busctl; do
-    command -v "$_c" > /dev/null 2>&1 || _why="needs $_c"
+    dep_have cmd "$_c" || _why=$DEP_WHY
   done
   [ -x "$XDPW" ] || _why="no backend at $XDPW"
-  [ -x "$T/pwconsume" ] || _why="no pipewire consumer (libpipewire-0.3-dev)"
+  # build_pwconsume built it unless the headers are missing
+  dep_have file /usr/include/pipewire-0.3/pipewire/pipewire.h || _why=$DEP_WHY
   if [ -n "$_why" ]; then
     printf '  skip xdpw-window-only: %s\n' "$_why"; return
   fi
@@ -1400,8 +1408,14 @@ session_gpu() {
     [ -r "$_n" ] && [ -w "$_n" ] && { _rn=$_n; break; }
   done
   if [ -z "$_rn" ] || [ ! -x "$T/capture-gbm" ]; then
-    _why=${_rn:+no libgbm}
-    printf '  skip capture-gpu: %s\n' "${_why:-no usable render node}"
+    _why="no usable render node"
+    if [ -n "$_rn" ]; then   # build_capture_gbm: no gbm, or no dmabuf xml
+      if dep_have file /usr/include/gbm.h; then
+        dep_have file /usr/share/pkgconfig/wayland-protocols.pc || :
+        _why="needs linux-dmabuf-v1 (a newer $DEP_PKG)"
+      else _why=$DEP_WHY; fi
+    fi
+    printf '  skip capture-gpu: %s\n' "$_why"
     return
   fi
   write_ini "$T/gpu.ini" "$(printf '%s\n' '[output:HEADLESS-1]' \

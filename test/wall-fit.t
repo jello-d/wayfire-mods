@@ -8,7 +8,7 @@
 set -eu
 . "$(dirname "$0")/harness_lib"
 harness_init wall-fit
-command -v c++ >/dev/null 2>&1 || skip "needs c++"
+dep_need cmd c++
 
 cat > "$T/cases.cpp" <<'CPP'
 #include <cmath>

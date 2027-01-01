@@ -1,0 +1,47 @@
+# share/deps - wayfire-mods' system deps, its ONLY list. `sh setup.sh deps`
+# prints it, `sh setup.sh check` probes it, and the tests read it (harness
+# dep_have), never a copy of the names. Grammar and rules: shared-notes
+# _install-placement.md, "setup.sh deps".
+#
+#   <scope> <kind> <arg> <pkg>      pkg `-`: no apt package provides it
+#
+# Not here: the compositor's BUILD inputs (the -dev packages, meson, ninja),
+# which are tackup's (its compositor domain); the vocabulary has no build
+# scope.
+
+# --- runtime ---------------------------------------------------------------
+# check reads wayfire's rpath
+runtime cmd  readelf binutils
+# install writes /opt/wayfire and the portal drop-in
+runtime cmd  sudo    sudo
+# the drop-in points this distro unit at our patched backend
+runtime file /usr/lib/systemd/user/xdg-desktop-portal-wlr.service xdg-desktop-portal-wlr
+
+# --- optional --------------------------------------------------------------
+# check asks this user manager which backend it starts (silent without)
+optional cmd systemctl systemd
+
+# --- test ------------------------------------------------------------------
+# every test runs in test/jail
+test cmd  bwrap   bubblewrap
+# edge-warp.t and wall-fit.t compile the plugins' geometry
+test cmd  c++     g++
+# live.t: the compositor's clients, probes and the test clients it builds
+test cmd  python3 python3
+test cmd  cc      gcc
+test cmd  pkg-config pkgconf
+test cmd  foot    foot
+test cmd  grim    grim
+test cmd  wayland-info wayland-utils
+test cmd  wayland-scanner libwayland-bin
+test cmd  wlr-randr wlr-randr
+test gi   Gtk-3.0 gir1.2-gtk-3.0
+test file /usr/include/wayland-client.h libwayland-dev
+test file /usr/share/pkgconfig/wayland-protocols.pc wayland-protocols
+# live.t's xdpw-window-only (skipped without): a bus, pipewire, a consumer
+test cmd  pipewire pipewire-bin
+test cmd  dbus-run-session dbus-daemon
+test cmd  busctl  systemd
+test file /usr/include/pipewire-0.3/pipewire/pipewire.h libpipewire-0.3-dev
+# live.t's GPU capture session (skipped without)
+test file /usr/include/gbm.h libgbm-dev

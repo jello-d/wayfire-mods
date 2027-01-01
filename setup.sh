@@ -19,6 +19,7 @@
 #      [OK]/[FAIL] markers.
 #   uninstall  remove the prefix + the build stamps.
 #   test       run the in-repo suite (test/run).
+#   deps       the system deps (share/deps), one per line.
 #   version    the packaged version + the upstream pins.
 #
 # POSIX sh. Unlike a ~/.local package this installs to a SYSTEM prefix, so it
@@ -56,6 +57,11 @@ XDPW_DROPIN=${XDPW_DROPIN:-/etc/systemd/user/$XDPW_UNIT.d/50-wayfire-mods.conf}
 # A seam so a test never asks the live user manager.
 XDPW_SYSTEMCTL=${XDPW_SYSTEMCTL:-systemctl}
 RC=0
+# The system deps: share/deps, the one list, read through lib/deps_lib (the
+# shared-notes canonical, vendored; never a second parser). WFM_DEPS_LIST is
+# a TEST seam (test/deps.t feeds a list it can fail).
+. "$_root/lib/deps_lib"
+DEPS_LIST=${WFM_DEPS_LIST:-$_root/share/deps}
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   _G=$(printf '\033[32m'); _R=$(printf '\033[31m'); _O=$(printf '\033[0m')
@@ -180,8 +186,38 @@ checkout $_want): run setup.sh install"
   fi
 }
 
+# A missing runtime dep FAILs naming its package, a missing test dep WARNs,
+# optional ones are counted and never probed. Reports, never installs.
+check_deps() {
+  if ! _cd_l=$(deps_lines < "$DEPS_LIST"); then
+    bad "share/deps is malformed (above): nothing probed"; return
+  fi
+  _cd_ok=0; _cd_opt=0; _cd_bad=
+  while read -r _cd_st _cd_s _cd_k _cd_a _cd_p; do
+    case $_cd_st:$_cd_s in
+      :*) ;;
+      optional:*) _cd_opt=$((_cd_opt + 1)) ;;
+      ok:*) _cd_ok=$((_cd_ok + 1)) ;;
+      tool:runtime) _cd_bad=1
+        bad "cannot probe $_cd_k $_cd_a: its tool is missing \
+(install $(deps_tool_pkg "$_cd_k"))" ;;
+      tool:test) warn "cannot probe test dep $_cd_k $_cd_a: its tool is" \
+        "missing (install $(deps_tool_pkg "$_cd_k"))" ;;
+      missing:runtime) _cd_bad=1
+        bad "missing runtime dep: $(deps_want "$_cd_k" "$_cd_a" "$_cd_p")" ;;
+      missing:test)
+        warn "missing test dep: $(deps_want "$_cd_k" "$_cd_a" "$_cd_p")" ;;
+    esac
+  done <<EOF
+$(printf '%s\n' "$_cd_l" | deps_scan)
+EOF
+  [ -n "$_cd_bad" ] || ok "$_cd_ok runtime and test deps present;\
+ $_cd_opt optional not probed"
+}
+
 do_check() {
   echo "== $PKG (compositor stack from source) =="
+  check_deps
   if [ -x "$WAYFIRE" ]; then ok "wayfire installed ($WAYFIRE)"
   else bad "wayfire not installed ($WAYFIRE; run setup.sh install)"; return; fi
   if readelf -d "$WAYFIRE" 2>/dev/null | grep -E 'RUNPATH|RPATH' \
@@ -232,13 +268,17 @@ distro package installed, or did it rename its unit?)"; fi
   esac
 }
 
-_U="usage: setup.sh [install|verify|check|uninstall|test|version]"
+_U="usage: setup.sh [install|verify|check|uninstall|test|deps|version]"
 case "${1:-install}" in
   install)   do_install ;;
   verify)    do_verify ;;
   uninstall) do_uninstall ;;
   check)     do_check; exit "$RC" ;;
   test)      exec sh "$_root/test/run" ;;
+  deps)      [ "$#" -le 1 ] || {
+               echo "setup.sh: deps takes no option ('$2'): one list" >&2
+               exit 1; }
+             deps_lines < "$DEPS_LIST" ;;
   # internal: the drop-in step alone, for test/setup.t (install builds)
   xdpw-place) _xdpw_place ;;
   version)   . "$_root/refs"; echo \

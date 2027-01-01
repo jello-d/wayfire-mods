@@ -27,3 +27,20 @@ harness_init() {   # <name>
 pass() { printf 'ok   %s%s\n' "$TEST_NAME" "${1:+ ($1)}"; }
 fail() { printf 'FAIL %s: %s\n' "$TEST_NAME" "$1" >&2; exit 1; }
 skip() { printf 'skip %s (%s)\n' "$TEST_NAME" "$1"; exit 0; }
+
+# dep_have <kind> <arg>: 0 when share/deps' dep is present. Otherwise DEP_WHY
+# says so, naming its package FROM THE LIST (never a second copy of the
+# names), and it returns 1; DEP_PKG is that package either way. A dep the
+# list does not declare is a test bug: fail. dep_need: the same, skipping
+# the whole test without it.
+dep_have() {
+  . "$HERE/lib/deps_lib"
+  DEP_WHY=
+  DEP_PKG=$(deps_lines < "${WFM_DEPS_LIST:-$HERE/share/deps}" \
+    | awk -v k="$1" -v a="$2" '$2 == k && $3 == a { print $4; exit }')
+  [ -n "$DEP_PKG" ] || fail "dep_have $1 $2: share/deps does not declare it"
+  deps_probe "$1" "$2" && return 0
+  DEP_WHY="needs $(deps_want "$1" "$2" "$DEP_PKG")"
+  return 1
+}
+dep_need() { dep_have "$@" || skip "$DEP_WHY"; }
