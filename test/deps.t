@@ -25,12 +25,15 @@ _rc=0; sh "$S" no-such-verb >/dev/null 2>&1 || _rc=$?
 # installed", so only the deps lines and that one FAIL are in the output.
 mkdir "$T/p"
 _chk() { WF_PREFIX=$T/p WFM_DEPS_LIST=$L NO_COLOR=1 sh "$S" check 2>&1; }
+# The section's own verdict, which that FAIL would mask in a full check.
+_dck() { _rc=0; WFM_DEPS_LIST=$L sh "$S" deps-check >/dev/null 2>&1 || _rc=$?
+  [ "$_rc" = "$1" ] || fail "the deps section exited $_rc, want $1: $2"; }
 L=$T/list
 printf 'runtime cmd sh dash\nruntime cmd no-such-r pkg-r\n' > "$L"
 printf 'test cmd no-such-t pkg-t\noptional cmd no-such-o pkg-o\n' >> "$L"
 printf 'runtime cmd no-such-n - # built elsewhere\n' >> "$L"
-_rc=0; _o=$(_chk) || _rc=$?
-[ "$_rc" = 1 ] || fail "check with a missing runtime dep exited $_rc"
+_o=$(_chk) || :
+_dck 1 "a runtime dep missing"
 case $_o in *"[FAIL] missing runtime dep: cmd no-such-r (install pkg-r)"*) ;;
   *) fail "a missing runtime dep was not a FAIL naming pkg-r: $_o" ;; esac
 case $_o in *"[WARN] missing test dep: cmd no-such-t (install pkg-t)"*) ;;
@@ -44,11 +47,13 @@ case $_o in *"runtime and test deps present"*)
 printf 'runtime cmd sh dash\ntest cmd no-such-t pkg-t\n' > "$L"
 printf 'optional cmd no-such-o pkg-o\n' >> "$L"
 _o=$(_chk) || :
+_dck 0 "only a test dep missing"
 case $_o in *"[OK]   1 runtime and test deps present; 1 optional not"*) ;;
   *) fail "a list missing only a test dep was not counted OK: $_o" ;; esac
 printf 'runtime deb x y\n' > "$L"
 _o=$(_chk) || :
-case $_o in *"unknown kind 'deb'"*"[FAIL] share/deps is malformed"*) ;;
+_dck 1 "a malformed list"
+case $_o in *"unknown kind 'deb'"*"[FAIL] list is malformed"*) ;;
   *) fail "a malformed list was not named: $_o" ;; esac
 
 # --- dep_have: present, missing naming its package, undeclared --------------

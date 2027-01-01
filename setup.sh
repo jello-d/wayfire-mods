@@ -186,34 +186,10 @@ checkout $_want): run setup.sh install"
   fi
 }
 
-# A missing runtime dep FAILs naming its package, a missing test dep WARNs,
-# optional ones are counted and never probed. Reports, never installs.
-check_deps() {
-  if ! _cd_l=$(deps_lines < "$DEPS_LIST"); then
-    bad "share/deps is malformed (above): nothing probed"; return
-  fi
-  _cd_ok=0; _cd_opt=0; _cd_bad=
-  while read -r _cd_st _cd_s _cd_k _cd_a _cd_p; do
-    case $_cd_st:$_cd_s in
-      :*) ;;
-      optional:*) _cd_opt=$((_cd_opt + 1)) ;;
-      ok:*) _cd_ok=$((_cd_ok + 1)) ;;
-      tool:runtime) _cd_bad=1
-        bad "cannot probe $_cd_k $_cd_a: its tool is missing \
-(install $(deps_tool_pkg "$_cd_k"))" ;;
-      tool:test) warn "cannot probe test dep $_cd_k $_cd_a: its tool is" \
-        "missing (install $(deps_tool_pkg "$_cd_k"))" ;;
-      missing:runtime) _cd_bad=1
-        bad "missing runtime dep: $(deps_want "$_cd_k" "$_cd_a" "$_cd_p")" ;;
-      missing:test)
-        warn "missing test dep: $(deps_want "$_cd_k" "$_cd_a" "$_cd_p")" ;;
-    esac
-  done <<EOF
-$(printf '%s\n' "$_cd_l" | deps_scan)
-EOF
-  [ -n "$_cd_bad" ] || ok "$_cd_ok runtime and test deps present;\
- $_cd_opt optional not probed"
-}
+# The deps section is the canonical's deps_report: a missing runtime dep
+# FAILs naming its package, a missing test dep WARNs, optional ones are
+# counted and never probed. Reports, never installs.
+check_deps() { deps_report "$DEPS_LIST" "  " || RC=1; }
 
 do_check() {
   echo "== $PKG (compositor stack from source) =="
@@ -281,6 +257,9 @@ case "${1:-install}" in
              deps_lines < "$DEPS_LIST" ;;
   # internal: the drop-in step alone, for test/setup.t (install builds)
   xdpw-place) _xdpw_place ;;
+  # internal: check's deps section alone, its exit its verdict (test/deps.t;
+  # a full check also fails on the prefix a test has no stack in)
+  deps-check) check_deps; exit "$RC" ;;
   version)   . "$_root/refs"; echo \
     "$PKG $VERSION (wlroots $WLROOTS_REF, wayfire $WAYFIRE_REF," \
     "xdpw $XDPW_VERSION)" ;;
