@@ -5,9 +5,7 @@
 #
 #   <scope> <kind> <arg> <pkg>      pkg `-`: no apt package provides it
 #
-# Not here: the compositor's BUILD inputs (the -dev packages, meson, ninja),
-# which are tackup's (its compositor domain); the vocabulary has no build
-# scope.
+# A dep both install and a test need is declared once, as runtime.
 
 # --- runtime ---------------------------------------------------------------
 # check reads wayfire's rpath
@@ -17,6 +15,71 @@ runtime cmd  sudo    sudo
 # the drop-in points this distro unit at our patched backend
 runtime file /usr/lib/systemd/user/xdg-desktop-portal-wlr.service xdg-desktop-portal-wlr
 
+# --- runtime: what install BUILDS with (libexec/build-wayfire) -------------
+# Derived from what meson resolved at our pins (each _build/*/meson-info/
+# intro-dependencies.json); a header stands for its -dev package, as the
+# vocabulary has no pkg-config kind and no triplet paths.
+# The tools: fetch, configure, compile, and the generators meson calls.
+runtime cmd  git     git
+runtime cmd  meson   meson
+runtime cmd  ninja   ninja-build
+runtime cmd  cc      gcc
+runtime cmd  c++     g++
+runtime cmd  pkg-config pkgconf
+runtime cmd  wayland-scanner libwayland-bin
+# wayfire's vulkan shaders
+runtime cmd  glslangValidator glslang-tools
+# the locale/ .po files of wayfire, wcm, pixdecor and plugins-extra
+runtime cmd  msgfmt  gettext
+# wlroots' xwayland support
+runtime cmd  Xwayland xwayland
+# wlroots and wayfire
+runtime file /usr/include/wayland-client.h libwayland-dev
+runtime file /usr/share/pkgconfig/wayland-protocols.pc wayland-protocols
+runtime file /usr/include/xf86drm.h libdrm-dev
+runtime file /usr/include/gbm.h libgbm-dev
+runtime file /usr/include/EGL/egl.h libegl-dev
+runtime file /usr/include/GLES2/gl2.h libgles-dev
+runtime file /usr/include/vulkan/vulkan.h libvulkan-dev
+runtime file /usr/include/xkbcommon/xkbcommon.h libxkbcommon-dev
+runtime file /usr/include/libinput.h libinput-dev
+runtime file /usr/include/libudev.h libudev-dev
+runtime file /usr/include/pixman-1/pixman.h libpixman-1-dev
+runtime file /usr/include/xcb/xcb.h libxcb1-dev
+# wlroots alone
+runtime file /usr/include/libseat.h libseat-dev
+runtime file /usr/include/libdisplay-info/info.h libdisplay-info-dev
+runtime file /usr/include/libliftoff.h libliftoff-dev
+runtime file /usr/include/lcms2.h liblcms2-dev
+runtime file /usr/share/pkgconfig/hwdata.pc hwdata
+runtime file /usr/include/xcb/composite.h libxcb-composite0-dev
+runtime file /usr/include/xcb/render.h libxcb-render0-dev
+runtime file /usr/include/xcb/res.h libxcb-res0-dev
+runtime file /usr/include/xcb/xfixes.h libxcb-xfixes0-dev
+runtime file /usr/include/xcb/xcb_ewmh.h libxcb-ewmh-dev
+runtime file /usr/include/xcb/xcb_icccm.h libxcb-icccm4-dev
+runtime file /usr/include/xcb/xcb_errors.h libxcb-errors-dev
+# wayfire (and its wf-config), our plugins
+runtime file /usr/include/cairo/cairo.h libcairo2-dev
+runtime file /usr/include/pango-1.0/pango/pango.h libpango1.0-dev
+runtime file /usr/include/glm/glm.hpp libglm-dev
+runtime file /usr/include/png.h libpng-dev
+runtime file /usr/include/libxml2/libxml/parser.h libxml2-dev
+runtime file /usr/include/libevdev-1.0/libevdev/libevdev.h libevdev-dev
+# wcm (also libxkbregistry for its keyboard layouts)
+runtime file /usr/include/xkbcommon/xkbregistry.h libxkbregistry-dev
+runtime file /usr/include/gtkmm-3.0/gtkmm.h libgtkmm-3.0-dev
+runtime file /usr/include/fmt/format.h libfmt-dev
+# plugins-extra: giomm, and a bare dependency('boost'), which needs boost's
+# COMPILED libs (headers alone fail it). This header is libboost1.NN-dev's:
+# a box with only the headers passes the probe and fails the build.
+runtime file /usr/include/giomm-2.4/giomm.h libglibmm-2.4-dev
+runtime file /usr/include/boost/version.hpp libboost-all-dev
+# xdg-desktop-portal-wlr: inih, sd-bus, pipewire
+runtime file /usr/include/ini.h libinih-dev
+runtime file /usr/include/systemd/sd-bus.h libsystemd-dev
+runtime file /usr/include/pipewire-0.3/pipewire/pipewire.h libpipewire-0.3-dev
+
 # --- optional --------------------------------------------------------------
 # check asks this user manager which backend it starts (silent without)
 optional cmd systemctl systemd
@@ -24,24 +87,15 @@ optional cmd systemctl systemd
 # --- test ------------------------------------------------------------------
 # every test runs in test/jail
 test cmd  bwrap   bubblewrap
-# edge-warp.t and wall-fit.t compile the plugins' geometry
-test cmd  c++     g++
 # live.t: the compositor's clients, probes and the test clients it builds
+# (its compilers, scanner and headers are runtime above)
 test cmd  python3 python3
-test cmd  cc      gcc
-test cmd  pkg-config pkgconf
 test cmd  foot    foot
 test cmd  grim    grim
 test cmd  wayland-info wayland-utils
-test cmd  wayland-scanner libwayland-bin
 test cmd  wlr-randr wlr-randr
 test gi   Gtk-3.0 gir1.2-gtk-3.0
-test file /usr/include/wayland-client.h libwayland-dev
-test file /usr/share/pkgconfig/wayland-protocols.pc wayland-protocols
-# live.t's xdpw-window-only (skipped without): a bus, pipewire, a consumer
+# live.t's xdpw-window-only (skipped without): a bus and pipewire
 test cmd  pipewire pipewire-bin
 test cmd  dbus-run-session dbus-daemon
 test cmd  busctl  systemd
-test file /usr/include/pipewire-0.3/pipewire/pipewire.h libpipewire-0.3-dev
-# live.t's GPU capture session (skipped without)
-test file /usr/include/gbm.h libgbm-dev
