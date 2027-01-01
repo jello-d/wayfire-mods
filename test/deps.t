@@ -72,7 +72,7 @@ case $_o in "skip deps (needs cmd no-such-h (install pkg-h))") ;;
 
 # --- the real list: every dep a test names is declared ----------------------
 _n=0
-_re='dep_(have|need) (cmd|file|py|gi|gst) [A-Za-z0-9/._+-]+'
+_re='dep_(have|need) (cmd|file|py|gi|gst|pc) [A-Za-z0-9/._+-]+'
 for _f in "$HERE"/test/*.t; do
   [ "$_f" = "$HERE/test/deps.t" ] && continue
   for _d in $(grep -ohE "$_re" "$_f" | awk '{ print $2 ":" $3 }'); do

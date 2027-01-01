@@ -243,11 +243,11 @@ for _c in foot grim python3 wayland-info wayland-scanner cc pkg-config \
   dep_need cmd "$_c"
 done
 dep_need gi Gtk-3.0
-dep_need file /usr/include/wayland-client.h
-dep_need file /usr/share/pkgconfig/wayland-protocols.pc
+dep_need pc wayland-client
+dep_need pc wayland-protocols
 # proto_skip <xml>: a protocol this wayland-protocols lacks (too old)
 proto_skip() {
-  dep_need file /usr/share/pkgconfig/wayland-protocols.pc
+  dep_need pc wayland-protocols
   skip "needs $1 (a newer $DEP_PKG)"
 }
 
@@ -345,7 +345,7 @@ build_capture() {
 # build_capture_gbm <staging dir>: the same client WITH_GBM, for the GPU
 # session; absent (and that session skipped, loudly) without libgbm
 build_capture_gbm() {
-  dep_have file /usr/include/gbm.h || return 0
+  dep_have pc gbm || return 0
   _x=$(pkg-config --variable=pkgdatadir wayland-protocols)
   _x=$_x/stable/linux-dmabuf/linux-dmabuf-v1.xml
   [ -f "$_x" ] || return 0
@@ -428,7 +428,7 @@ build_failtest() {
 # reads a started stream with; absent (that check skipped, loudly) without
 # libpipewire's headers
 build_pwconsume() {
-  dep_have file /usr/include/pipewire-0.3/pipewire/pipewire.h || return 0
+  dep_have pc libpipewire-0.3 || return 0
   # shellcheck disable=SC2046  # pkg-config output is a word list
   cc -o "$T/pwconsume" "$HERE/test/live-pwconsume.c" \
     $(pkg-config --cflags --libs libpipewire-0.3) \
@@ -915,7 +915,7 @@ check_xdpw() {
   done
   [ -x "$XDPW" ] || _why="no backend at $XDPW"
   # build_pwconsume built it unless the headers are missing
-  dep_have file /usr/include/pipewire-0.3/pipewire/pipewire.h || _why=$DEP_WHY
+  dep_have pc libpipewire-0.3 || _why=$DEP_WHY
   if [ -n "$_why" ]; then
     printf '  skip xdpw-window-only: %s\n' "$_why"; return
   fi
@@ -1410,8 +1410,8 @@ session_gpu() {
   if [ -z "$_rn" ] || [ ! -x "$T/capture-gbm" ]; then
     _why="no usable render node"
     if [ -n "$_rn" ]; then   # build_capture_gbm: no gbm, or no dmabuf xml
-      if dep_have file /usr/include/gbm.h; then
-        dep_have file /usr/share/pkgconfig/wayland-protocols.pc || :
+      if dep_have pc gbm; then
+        dep_have pc wayland-protocols || :
         _why="needs linux-dmabuf-v1 (a newer $DEP_PKG)"
       else _why=$DEP_WHY; fi
     fi
