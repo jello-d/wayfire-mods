@@ -76,6 +76,10 @@ runtime file /usr/include/fmt/format.h libfmt-dev
 # live in the triplet lib dir, which no probe may name, so this probes the
 # metapackage that pulls them (its copyright file: minimal images keep
 # those). Compiled boost from elsewhere fails it and installs the package.
+# DEBIAN-ONLY: on Fedora or Arch it never passes (boost-devel, boost ship
+# no such file). Chosen over the portable boost/version.hpp, which Ubuntu's
+# headers-only libboost-dev passes while the build fails; the stack is
+# built on Ubuntu boxes only.
 runtime file /usr/include/giomm-2.4/giomm.h libglibmm-2.4-dev
 runtime file /usr/share/doc/libboost-all-dev/copyright libboost-all-dev
 # xdg-desktop-portal-wlr: inih, sd-bus, pipewire
