@@ -20,6 +20,9 @@
 #   uninstall  remove the prefix + the build stamps.
 #   test       run the in-repo suite (test/run).
 #   deps       the system deps (share/deps), one per line.
+#   deps install [runtime|test|optional...]
+#              install the missing ones (default runtime) with sudo
+#              apt-get; `install` offers it first.
 #   version    the packaged version + the upstream pins.
 #
 # POSIX sh. Unlike a ~/.local package this installs to a SYSTEM prefix, so it
@@ -109,6 +112,10 @@ _build() {   # <prefix>: run the recipe against a prefix
 }
 
 do_install() {
+  # Deps first, before anything is built or placed: on a terminal the
+  # missing ones are installed (sudo asks); off one the command is named and
+  # this fails; under an integrator (DEPS_INTEGRATOR) it only warns.
+  deps_ensure "$DEPS_LIST" "$0" || return 1
   # Sudo-SAFE: if the system prefix is not writable and there is no cached,
   # non-interactive sudo (e.g. a Link-phase staged run with no tty), skip rather
   # than hang on a password prompt. The real build runs where sudo is authed.
@@ -189,7 +196,22 @@ checkout $_want): run setup.sh install"
 # The deps section is the canonical's deps_report: a missing runtime dep
 # FAILs naming its package, a missing test dep WARNs, optional ones are
 # counted and never probed. Reports, never installs.
-check_deps() { deps_report "$DEPS_LIST" "  " || RC=1; }
+check_deps() { deps_report "$DEPS_LIST" "  " "$0" || RC=1; }
+
+# _deps_verb deps [install [scope...]]: the list, or installing from it
+# (deps_install: what is missing, that root is needed, then sudo apt-get).
+# Any other argument is refused with 1: 2 would read as "not adopted".
+_deps_verb() {
+  [ "$#" -gt 1 ] || { deps_lines < "$DEPS_LIST"; return; }
+  [ "$2" = install ] || {
+    echo "setup.sh: deps takes only 'install' ('$2'): one list" >&2; exit 1; }
+  shift 2
+  for _ds; do
+    case $_ds in runtime|test|optional) ;;
+      *) echo "setup.sh: deps install: no scope '$_ds'" >&2; exit 1 ;; esac
+  done
+  deps_install "$DEPS_LIST" "$@"
+}
 
 do_check() {
   echo "== $PKG (compositor stack from source) =="
@@ -244,17 +266,15 @@ distro package installed, or did it rename its unit?)"; fi
   esac
 }
 
-_U="usage: setup.sh [install|verify|check|uninstall|test|deps|version]"
+_U="usage: setup.sh [install|verify|check|uninstall|test|version]
+       setup.sh deps [install [runtime|test|optional...]]"
 case "${1:-install}" in
   install)   do_install ;;
   verify)    do_verify ;;
   uninstall) do_uninstall ;;
   check)     do_check; exit "$RC" ;;
   test)      exec sh "$_root/test/run" ;;
-  deps)      [ "$#" -le 1 ] || {
-               echo "setup.sh: deps takes no option ('$2'): one list" >&2
-               exit 1; }
-             deps_lines < "$DEPS_LIST" ;;
+  deps)      _deps_verb "$@" ;;
   # internal: the drop-in step alone, for test/setup.t (install builds)
   xdpw-place) _xdpw_place ;;
   # internal: check's deps section alone, its exit its verdict (test/deps.t;

@@ -5,6 +5,7 @@
 # the usage exit is pinned here too; so is the skip helper naming the package
 # from the list.
 set -eu
+# shellcheck source=SCRIPTDIR/harness_lib
 . "$(dirname "$0")/harness_lib"
 harness_init deps
 S=$HERE/setup.sh
@@ -81,4 +82,56 @@ for _f in "$HERE"/test/*.t; do
 done
 [ "$_n" -gt 0 ] || fail "found no dep_have or dep_need in the tests"
 
-pass "verb, usage exit, check, skip helper; $_n test deps declared"
+# --- deps install, and install's deps hook (deps_install, deps_ensure) ------
+# One runtime dep, a file the stub apt-get creates. The stub sudo refuses
+# `sudo -n` (so install takes its no-sudo skip and never builds), logs the
+# rest and resets the env as the real one does. Paths are baked in: an
+# exported one would not survive that reset.
+mkdir -p "$T/dstub"
+DLOG=$T/dlog DHAVE=$T/dhave
+printf '%s\n' '#!/bin/sh' "echo \"apt-get \$*\" >> '$DLOG'" 'shift' \
+  "for p; do : > '$DHAVE'-\"\${p#pkg-}\"; done" > "$T/dstub/apt-get"
+printf '%s\n' '#!/bin/sh' '[ "${1:-}" = -n ] && exit 1' \
+  "echo \"sudo \$*\" >> '$DLOG'" \
+  'exec env -i PATH="$PATH" HOME="$HOME" "$@"' > "$T/dstub/sudo"
+chmod +x "$T/dstub/apt-get" "$T/dstub/sudo"
+printf 'runtime file %s-a pkg-a\n' "$DHAVE" > "$T/dlist"
+di() {   # setup.sh, stubs first on PATH, the list a seam, no terminal
+  ( PATH="$T/dstub:$PATH" WFM_DEPS_LIST="$T/dlist" WF_PREFIX="$T/ro/p" \
+    WBM_CACHE="$T/cache"; export PATH WFM_DEPS_LIST WF_PREFIX WBM_CACHE
+    sh "$S" "$@" < /dev/null )
+}
+_rc=0; di deps install bogus >/dev/null 2>&1 || _rc=$?
+[ "$_rc" = 1 ] || fail "deps install took a bad scope (exit $_rc)"
+_rc=0; di deps frob >/dev/null 2>&1 || _rc=$?
+[ "$_rc" = 1 ] || fail "deps took a word other than install (exit $_rc)"
+rm -f "$DLOG" "$DHAVE-a"
+di deps install > "$T/di.out" 2>&1 \
+  || fail "deps install failed: $(cat "$T/di.out")"
+[ -e "$DHAVE-a" ] || fail "deps install did not install the missing dep"
+grep -qx 'sudo apt-get install pkg-a' "$DLOG" \
+  || fail "deps install was not one sudo apt-get: $(cat "$DLOG")"
+grep -q 'needs root' "$T/di.out" \
+  || fail "deps install did not say root is needed: $(cat "$T/di.out")"
+rm -f "$DLOG" "$DHAVE-a"
+_o=$(di install 2>&1) \
+  && fail "an install off a terminal with a dep missing passed: $_o"
+case $_o in *'deps install (it needs root'*) ;;
+  *) fail "the failed install did not name the command: $_o" ;; esac
+case $_o in *skipping*) fail "install went past its deps: $_o" ;; esac
+[ ! -e "$DLOG" ] || fail "an install off a terminal ran apt"
+_o=$(DEPS_INTEGRATOR=drydock di install 2>&1) \
+  || fail "under an integrator, a missing dep failed the install: $_o"
+case $_o in *'WARNING: missing runtime dep'*) ;;
+  *) fail "under an integrator, the miss was not named: $_o" ;; esac
+case $_o in *skipping*) ;;
+  *) fail "the stubbed install did not take its no-sudo skip: $_o" ;; esac
+[ ! -e "$T/ro" ] || fail "the stubbed install created its prefix"
+# check's FAIL names the remedy, the command to run
+printf 'runtime cmd no-such-r pkg-r\n' > "$L"
+_o=$(_chk) || :
+case $_o in *"deps install"*) ;;
+  *) fail "check's runtime FAIL did not name deps install: $_o" ;; esac
+
+pass "verb, usage exit, check, skip helper, deps install, install hook;\
+ $_n test deps declared"

@@ -48,6 +48,8 @@ sudo ./setup.sh install   # build + install into /opt/wayfire (incremental)
 ./setup.sh check          # installed + self-contained + components? [OK]/[FAIL]
 ./setup.sh uninstall      # remove the prefix + stamps
 ./setup.sh version        # package version + wlroots/Wayfire pins
+./setup.sh deps           # the system deps (share/deps), one per line
+./setup.sh deps install   # install the missing ones (sudo apt-get)
 ```
 
 `install` is incremental (each component stamp-gated) and sudo-safe (it skips
