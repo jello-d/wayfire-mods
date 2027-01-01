@@ -70,11 +70,14 @@ runtime file /usr/include/libevdev-1.0/libevdev/libevdev.h libevdev-dev
 runtime file /usr/include/xkbcommon/xkbregistry.h libxkbregistry-dev
 runtime file /usr/include/gtkmm-3.0/gtkmm.h libgtkmm-3.0-dev
 runtime file /usr/include/fmt/format.h libfmt-dev
-# plugins-extra: giomm, and a bare dependency('boost'), which needs boost's
-# COMPILED libs (headers alone fail it). This header is libboost1.NN-dev's:
-# a box with only the headers passes the probe and fails the build.
+# plugins-extra: giomm, and a bare dependency('boost'). meson's boost
+# finder fails with no boost LIBRARY file at all, even for headers only
+# (BoostDependency.run_check: `if not any_libs_found: return False`). Those
+# live in the triplet lib dir, which no probe may name, so this probes the
+# metapackage that pulls them (its copyright file: minimal images keep
+# those). Compiled boost from elsewhere fails it and installs the package.
 runtime file /usr/include/giomm-2.4/giomm.h libglibmm-2.4-dev
-runtime file /usr/include/boost/version.hpp libboost-all-dev
+runtime file /usr/share/doc/libboost-all-dev/copyright libboost-all-dev
 # xdg-desktop-portal-wlr: inih, sd-bus, pipewire
 runtime file /usr/include/ini.h libinih-dev
 runtime file /usr/include/systemd/sd-bus.h libsystemd-dev
